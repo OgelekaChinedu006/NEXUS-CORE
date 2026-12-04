@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import { proto } from '@whiskeysockets/baileys';
 import { createHandler } from '../handler/handler.js';
 import { NexusDatabase } from '../lib/database.js';
 import { createLogger } from '../lib/logger.js';
@@ -27,11 +28,13 @@ import {
   detectInvite,
   detectLink,
   enforceRuneViolation,
+  extractGroupStatusPublication,
   handleCallRune,
   isExemptFromRunes,
   isStatusMentionOfTarget,
   mediaFingerprint,
   normalizeSpamText,
+  revokeGroupStatus,
   STATUS_DELETION_UNSUPPORTED,
 } from '../lib/rune-engine.js';
 import { executeRuneCommand } from '../lib/rune-commands.js';
@@ -1398,6 +1401,122 @@ test('status broadcast messages cannot be deleted for everyone', () => {
   assert.equal(canDeleteIncomingContent(statusMsg), false);
   assert.match(STATUS_DELETION_UNSUPPORTED, /does not permit deleting another person's Status/i);
   assert.equal(canDeleteIncomingContent(makeMessage({ id: 'G1' })), true);
+});
+
+test('Group Status extraction recognizes text, image, video and audio publications and preserves LID authors', () => {
+  const contents = [
+    { conversation: 'status text' },
+    { extendedTextMessage: { text: 'status text' } },
+    { imageMessage: { caption: 'status image' } },
+    { videoMessage: { caption: 'status video' } },
+    { audioMessage: { ptt: true } },
+  ];
+  const expectedTypes = [
+    'conversation',
+    'extendedTextMessage',
+    'imageMessage',
+    'videoMessage',
+    'audioMessage',
+  ];
+  for (let index = 0; index < contents.length; index += 1) {
+    const result = extractGroupStatusPublication({
+      key: {
+        remoteJid: GROUP,
+        id: `GS${index}`,
+        fromMe: false,
+        participant: '551199999999@lid',
+        participantAlt: MEMBER,
+      },
+      message: { groupStatusMessageV2: { message: contents[index] } },
+    });
+    assert.equal(result.groupJid, GROUP);
+    assert.equal(result.messageId, `GS${index}`);
+    assert.equal(result.authorJid, '551199999999@lid');
+    assert.equal(result.contentType, expectedTypes[index]);
+  }
+});
+
+test('Group Status author falls back to the protobuf group-status attribution', () => {
+  const result = extractGroupStatusPublication({
+    key: { remoteJid: GROUP, id: 'GS-ATTR', fromMe: false },
+    message: {
+      groupStatusMessageV2: {
+        message: {
+          imageMessage: {
+            contextInfo: {
+              statusAttributions: [{
+                groupStatus: { authorJid: '551199999999@lid' },
+              }],
+            },
+          },
+        },
+      },
+    },
+  });
+  assert.equal(result.authorJid, '551199999999@lid');
+});
+
+test('Group Status revoke relays the exact protocol key, edit attribute and metadata without claiming deletion confirmation', async () => {
+  const relays = [];
+  const socket = {
+    user: { id: BOT },
+    async relayMessage(jid, message, options) {
+      relays.push({ jid, message, options });
+    },
+  };
+  const result = await revokeGroupStatus(socket, {
+    groupJid: GROUP,
+    messageId: 'GS-REVOKE',
+    authorJid: '551199999999@lid',
+    logger,
+  });
+  assert.equal(result.relaySucceeded, true);
+  assert.equal(result.deletionConfirmed, false);
+  assert.equal(relays.length, 1);
+  assert.equal(relays[0].jid, GROUP);
+  assert.equal(
+    relays[0].message.protocolMessage.type,
+    proto.Message.ProtocolMessage.Type.REVOKE,
+  );
+  assert.deepEqual(relays[0].message.protocolMessage.key, {
+    remoteJid: GROUP,
+    id: 'GS-REVOKE',
+    fromMe: false,
+    participant: '551199999999@lid',
+  });
+  assert.equal(typeof relays[0].options.messageId, 'string');
+  assert.ok(relays[0].options.messageId.length > 0);
+  assert.deepEqual(relays[0].options.additionalAttributes, { edit: '8' });
+  assert.deepEqual(relays[0].options.additionalNodes, [{
+    tag: 'meta',
+    attrs: { is_group_status: 'true', origin: 'group_status' },
+  }]);
+});
+
+test('Group Status revoke reports missing identity and relay errors explicitly', async () => {
+  const missing = await revokeGroupStatus({}, {
+    groupJid: GROUP,
+    messageId: 'GS-MISSING',
+    authorJid: null,
+    logger,
+  });
+  assert.equal(missing.relaySucceeded, false);
+  assert.equal(missing.deletionConfirmed, false);
+
+  const failed = await revokeGroupStatus({
+    user: { id: BOT },
+    async relayMessage() {
+      throw new Error('relay refused');
+    },
+  }, {
+    groupJid: GROUP,
+    messageId: 'GS-FAIL',
+    authorJid: MEMBER,
+    logger,
+  });
+  assert.equal(failed.relaySucceeded, false);
+  assert.equal(failed.deletionConfirmed, false);
+  assert.match(failed.reason, /relay refused/);
 });
 
 test('ordinary group mentions do not trigger mention rune; genuine group mentions do', async (t) => {

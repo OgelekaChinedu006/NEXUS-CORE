@@ -1,16 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createCipheriv, createHmac, randomBytes } from 'node:crypto';
 import path from 'node:path';
+import { encryptMediaRetryRequest, getMediaKeys } from '@whiskeysockets/baileys';
 import { loadCommands } from '../lib/registry.js';
 import { createLogger } from '../lib/logger.js';
 import { CommandError } from '../lib/helpers.js';
 import {
+  buildQuotedWAMessage,
   DELIVERY_FAILED,
   MISSING_QUOTE,
   OWNER_MISSING,
   RETRIEVAL_FAILED,
   UNSUPPORTED,
   VV_SUCCESS_MESSAGE,
+  downloadViewOnceBuffer,
   inspectViewOnceMessage,
   ownerRevealCaption,
   recoverQuotedViewOnce,
@@ -26,6 +30,7 @@ const SENDER = 'member@s.whatsapp.net';
 const IMAGE = Buffer.from('fake-image');
 const VIDEO = Buffer.from('fake-video');
 const AUDIO = Buffer.from('fake-audio');
+const QUOTED_ID = 'quoted-message-id';
 
 let registryPromise;
 function registry() {
@@ -74,6 +79,28 @@ function quotedAudio({ ptt = false, ...overrides } = {}, wrapper = 'viewOnceMess
     },
     wrapper,
   );
+}
+
+async function encryptMedia(buffer, type) {
+  const mediaKey = randomBytes(32);
+  const { iv, cipherKey, macKey } = await getMediaKeys(mediaKey, type);
+  const cipher = createCipheriv('aes-256-cbc', cipherKey, iv);
+  const ciphertext = Buffer.concat([cipher.update(buffer), cipher.final()]);
+  const mac = createHmac('sha256', macKey).update(iv).update(ciphertext).digest().subarray(0, 10);
+  return { mediaKey, encrypted: Buffer.concat([ciphertext, mac]) };
+}
+
+async function withMediaFetch(respond, callback) {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, options) => {
+    const response = await respond(String(input), options);
+    return response === undefined ? originalFetch(input, options) : response;
+  };
+  try {
+    return await callback();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 }
 
 function context(overrides = {}) {
@@ -130,12 +157,468 @@ test('vv and vv2 are independently registered under Sovereign without aliases or
   assert.deepEqual(vv2.aliases, []);
   assert.equal(vv.usage, 'vv');
   assert.equal(vv2.usage, 'vv2');
+  assert.equal(vv.cooldownMs, 3000);
+  assert.equal(vv2.cooldownMs, 3000);
+  assert.equal(vv.timeoutMs, 45000);
+  assert.equal(vv2.timeoutMs, 45000);
   assert.equal(loaded.get('vv'), vv);
   assert.equal(loaded.get('vv2'), vv2);
 
   const sovereign = loaded.all().filter((command) => command.category === 'sovereign');
   assert.equal(sovereign.filter((command) => command.name === 'vv').length, 1);
   assert.equal(sovereign.filter((command) => command.name === 'vv2').length, 1);
+});
+
+test('buildQuotedWAMessage reconstructs the original quoted key without a synthetic ID', () => {
+  const message = { imageMessage: { mediaKey: Buffer.alloc(32) } };
+  const ctx = {
+    botJid: 'bot@s.whatsapp.net',
+    chatJid: GROUP,
+    quoted: {
+      message,
+      stanzaId: QUOTED_ID,
+      remoteJid: GROUP,
+      participant: 'member:17@s.whatsapp.net',
+    },
+  };
+
+  assert.deepEqual(buildQuotedWAMessage(ctx), {
+    key: {
+      id: QUOTED_ID,
+      remoteJid: GROUP,
+      participant: SENDER,
+      fromMe: false,
+    },
+    message,
+  });
+
+  assert.deepEqual(
+    buildQuotedWAMessage({
+      chatJid: GROUP,
+      quoted: { message, key: { id: QUOTED_ID, remoteJid: GROUP, fromMe: true } },
+    }).key,
+    { id: QUOTED_ID, remoteJid: GROUP, fromMe: true },
+  );
+
+  for (const fromMe of [true, false]) {
+    const privateQuote = buildQuotedWAMessage({
+      chatJid: OWNER,
+      quoted: {
+        message,
+        stanzaId: QUOTED_ID,
+        remoteJid: OWNER,
+        key: { id: QUOTED_ID, remoteJid: OWNER, fromMe },
+      },
+    });
+    assert.deepEqual(privateQuote.key, {
+      id: QUOTED_ID,
+      remoteJid: OWNER,
+      fromMe,
+    });
+
+    const retry = encryptMediaRetryRequest(privateQuote.key, Buffer.alloc(32, 1), 'bot@s.whatsapp.net');
+    const retryRequest = retry.content.find((node) => node.tag === 'rmr');
+    assert.deepEqual(retryRequest.attrs, {
+      jid: OWNER,
+      from_me: String(fromMe),
+      participant: undefined,
+    });
+  }
+});
+
+test('the Baileys downloader decrypts wrapped image, video, audio and voice media', async () => {
+  const cases = [
+    { kind: 'image', type: 'image', media: quotedImage(), expected: Buffer.from('image bytes') },
+    { kind: 'video', type: 'video', media: quotedVideo(), expected: Buffer.from('video bytes') },
+    { kind: 'audio', type: 'audio', media: quotedAudio(), expected: Buffer.from('audio bytes') },
+    {
+      kind: 'voice',
+      type: 'audio',
+      media: { ephemeralMessage: { message: quotedAudio({ ptt: true }) } },
+      expected: Buffer.from('voice bytes'),
+    },
+  ];
+  const responses = new Map();
+  const contexts = [];
+
+  for (const [index, item] of cases.entries()) {
+    const { mediaKey, encrypted } = await encryptMedia(item.expected, item.type);
+    const directPath = `/mms/${item.type}/test-${index}`;
+    const nested = inspectViewOnceMessage(item.media);
+    assert.equal(nested.ok, true);
+    Object.assign(nested.media, {
+      directPath,
+      mediaKey,
+      ...(index === 0 ? {} : { url: `https://mmg.whatsapp.net${directPath}` }),
+    });
+    responses.set(`https://mmg.whatsapp.net${directPath}`, encrypted);
+    contexts.push({ item, inspected: nested, directPath });
+  }
+
+  await withMediaFetch(async (url) => {
+    const encrypted = responses.get(url);
+    return encrypted ? new Response(encrypted) : undefined;
+  }, async () => {
+    for (const { item, inspected } of contexts) {
+      const quotedMessage = item.media;
+      const ctx = {
+        chatJid: GROUP,
+        botJid: 'bot@s.whatsapp.net',
+        quoted: {
+          message: quotedMessage,
+          stanzaId: QUOTED_ID,
+          remoteJid: GROUP,
+          participant: SENDER,
+        },
+      };
+      const recovered = await downloadViewOnceBuffer(inspected, {
+        sock: {},
+        quotedMessage,
+        ctx,
+      });
+      assert.deepEqual(recovered, item.expected, `${item.kind} payload`);
+    }
+  });
+});
+
+test('missing media location triggers a refresh using the reconstructed quoted key', async () => {
+  const { mediaKey, encrypted } = await encryptMedia(IMAGE, 'image');
+  const quotedMessage = quotedImage({ mediaKey });
+  const inspected = inspectViewOnceMessage(quotedMessage);
+  const expectedKey = {
+    id: QUOTED_ID,
+    remoteJid: GROUP,
+    participant: SENDER,
+    fromMe: false,
+  };
+  let refreshCount = 0;
+
+  await withMediaFetch(async (url) => {
+    if (url === 'https://mmg.whatsapp.net/mms/image/refreshed') return new Response(encrypted);
+    return undefined;
+  }, async () => {
+    const recovered = await downloadViewOnceBuffer(inspected, {
+      quotedMessage,
+      ctx: {
+        botJid: 'bot@s.whatsapp.net',
+        chatJid: GROUP,
+        quoted: {
+          message: quotedMessage,
+          stanzaId: QUOTED_ID,
+          remoteJid: GROUP,
+          participant: SENDER,
+        },
+      },
+      sock: {
+        async updateMediaMessage(message) {
+          refreshCount += 1;
+          assert.deepEqual(message.key, expectedKey);
+          const updated = structuredClone(message);
+          const inner = updated.message.viewOnceMessage.message.imageMessage;
+          inner.directPath = '/mms/image/refreshed';
+          inner.url = 'https://mmg.whatsapp.net/mms/image/refreshed';
+          return updated;
+        },
+      },
+    });
+    assert.deepEqual(recovered, IMAGE);
+  });
+  assert.equal(refreshCount, 1);
+});
+
+test('directPath-only media downloads through Baileys content decryption', async () => {
+  const { mediaKey, encrypted } = await encryptMedia(IMAGE, 'image');
+  const directPath = '/mms/image/directpath-only';
+  const quotedMessage = quotedImage({ mediaKey, directPath });
+  const inspected = inspectViewOnceMessage(quotedMessage);
+
+  await withMediaFetch(async (url) => {
+    if (url === `https://mmg.whatsapp.net${directPath}`) return new Response(encrypted);
+    return undefined;
+  }, async () => {
+    const recovered = await downloadViewOnceBuffer(inspected, {
+      quotedMessage,
+      sock: {},
+      ctx: {
+        chatJid: GROUP,
+        botJid: 'bot@s.whatsapp.net',
+        quoted: {
+          message: quotedMessage,
+          stanzaId: QUOTED_ID,
+          remoteJid: GROUP,
+          participant: SENDER,
+        },
+      },
+    });
+    assert.deepEqual(recovered, IMAGE);
+  });
+});
+
+test('HTTP 500 fails once without a duplicate download or media refresh', async () => {
+  const { mediaKey } = await encryptMedia(IMAGE, 'image');
+  const directPath = '/mms/image/server-error';
+  const quotedMessage = quotedImage({
+    mediaKey,
+    directPath,
+    url: `https://mmg.whatsapp.net${directPath}`,
+  });
+  const inspected = inspectViewOnceMessage(quotedMessage);
+  let fetches = 0;
+  let refreshes = 0;
+
+  await withMediaFetch(async (url) => {
+    if (url === `https://mmg.whatsapp.net${directPath}`) {
+      fetches += 1;
+      return new Response('', { status: 500 });
+    }
+    return undefined;
+  }, async () => {
+    await assert.rejects(
+      () =>
+        downloadViewOnceBuffer(inspected, {
+          quotedMessage,
+          ctx: {
+            chatJid: GROUP,
+            botJid: 'bot@s.whatsapp.net',
+            quoted: {
+              message: quotedMessage,
+              stanzaId: QUOTED_ID,
+              remoteJid: GROUP,
+              participant: SENDER,
+            },
+          },
+          sock: {
+            async updateMediaMessage() {
+              refreshes += 1;
+              throw new Error('HTTP 500 must not request a re-upload');
+            },
+          },
+        }),
+      (error) => {
+        assert.equal(error instanceof CommandError, true);
+        assert.equal(error.message, RETRIEVAL_FAILED);
+        assert.equal(error.cause?.output?.statusCode, 500);
+        return true;
+      },
+    );
+  });
+
+  assert.equal(fetches, 1);
+  assert.equal(refreshes, 0);
+});
+
+for (const status of [404, 410]) {
+  test(`directPath-only ${status} triggers one Baileys refresh and retries successfully`, async () => {
+    const { mediaKey, encrypted } = await encryptMedia(VIDEO, 'video');
+    const expiredPath = `/mms/video/expired-${status}`;
+    const refreshedPath = `/mms/video/refreshed-${status}`;
+    const quotedMessage = quotedVideo({ mediaKey, directPath: expiredPath });
+    const inspected = inspectViewOnceMessage(quotedMessage);
+    const fetches = [];
+    let refreshes = 0;
+
+    await withMediaFetch(async (url) => {
+      fetches.push(url);
+      if (url === `https://mmg.whatsapp.net${expiredPath}`) {
+        return new Response('', { status });
+      }
+      if (url === `https://mmg.whatsapp.net${refreshedPath}`) {
+        return new Response(encrypted);
+      }
+      return undefined;
+    }, async () => {
+      const recovered = await downloadViewOnceBuffer(inspected, {
+        quotedMessage,
+        ctx: {
+          chatJid: GROUP,
+          botJid: 'bot@s.whatsapp.net',
+          quoted: {
+            message: quotedMessage,
+            stanzaId: QUOTED_ID,
+            remoteJid: GROUP,
+            participant: SENDER,
+          },
+        },
+        sock: {
+          async updateMediaMessage(message) {
+            refreshes += 1;
+            assert.deepEqual(message.key, {
+              id: QUOTED_ID,
+              remoteJid: GROUP,
+              participant: SENDER,
+              fromMe: false,
+            });
+            const updated = structuredClone(message);
+            const refreshedMedia = updated.message.viewOnceMessageV2.message.videoMessage;
+            assert.deepEqual(Buffer.from(refreshedMedia.mediaKey), mediaKey);
+            assert.equal(refreshedMedia.mimetype, 'video/mp4');
+            refreshedMedia.directPath = refreshedPath;
+            return updated;
+          },
+        },
+      });
+      assert.deepEqual(recovered, VIDEO);
+    });
+
+    assert.equal(refreshes, 1);
+    assert.deepEqual(fetches, [
+      `https://mmg.whatsapp.net${expiredPath}`,
+      `https://mmg.whatsapp.net${refreshedPath}`,
+    ]);
+  });
+}
+
+test('failed directPath-only refresh is attempted once and does not retry indefinitely', async () => {
+  const { mediaKey } = await encryptMedia(AUDIO, 'audio');
+  const directPath = '/mms/audio/expired';
+  const quotedMessage = quotedAudio({ mediaKey, directPath });
+  const inspected = inspectViewOnceMessage(quotedMessage);
+  let fetches = 0;
+  let refreshes = 0;
+
+  await withMediaFetch(async (url) => {
+    if (url === `https://mmg.whatsapp.net${directPath}`) {
+      fetches += 1;
+      return new Response('', { status: 410 });
+    }
+    return undefined;
+  }, async () => {
+    await assert.rejects(
+      () =>
+        downloadViewOnceBuffer(inspected, {
+          quotedMessage,
+          ctx: {
+            chatJid: GROUP,
+            botJid: 'bot@s.whatsapp.net',
+            quoted: {
+              message: quotedMessage,
+              stanzaId: QUOTED_ID,
+              remoteJid: GROUP,
+              participant: SENDER,
+            },
+          },
+          sock: {
+            async updateMediaMessage() {
+              refreshes += 1;
+              throw new Error('device unavailable');
+            },
+          },
+        }),
+      (error) => {
+        assert.equal(error instanceof CommandError, true);
+        assert.equal(error.message, RETRIEVAL_FAILED);
+        return true;
+      },
+    );
+  });
+
+  assert.equal(fetches, 1);
+  assert.equal(refreshes, 1);
+});
+
+test('private directPath retry is suppressed when the original fromMe value is unknown', async () => {
+  const { mediaKey } = await encryptMedia(IMAGE, 'image');
+  const directPath = '/mms/image/private-unknown-key';
+  const quotedMessage = quotedImage({ mediaKey, directPath });
+  const inspected = inspectViewOnceMessage(quotedMessage);
+  let refreshes = 0;
+
+  await withMediaFetch(async (url) => {
+    if (url === `https://mmg.whatsapp.net${directPath}`) {
+      return new Response('', { status: 404 });
+    }
+    return undefined;
+  }, async () => {
+    await assert.rejects(
+      () =>
+        downloadViewOnceBuffer(inspected, {
+          quotedMessage,
+          ctx: {
+            chatJid: OWNER,
+            botJid: 'bot@s.whatsapp.net',
+            quoted: {
+              message: quotedMessage,
+              stanzaId: QUOTED_ID,
+              remoteJid: OWNER,
+            },
+          },
+          sock: {
+            async updateMediaMessage() {
+              refreshes += 1;
+              throw new Error('must not issue a retry with an unknown key');
+            },
+          },
+        }),
+      (error) => {
+        assert.equal(error instanceof CommandError, true);
+        assert.equal(error.message, RETRIEVAL_FAILED);
+        return true;
+      },
+    );
+  });
+
+  assert.equal(refreshes, 0);
+});
+
+test('Baileys re-uploads expired media using the original quote key', async () => {
+  const { mediaKey, encrypted } = await encryptMedia(VIDEO, 'video');
+  const quotedMessage = quotedVideo({
+    mediaKey,
+    directPath: '/mms/video/expired',
+    url: 'https://mmg.whatsapp.net/mms/video/expired',
+  });
+  const inspected = inspectViewOnceMessage(quotedMessage);
+  const requests = [];
+
+  await withMediaFetch(async (url) => {
+    if (url.endsWith('/mms/video/expired')) return new Response('', { status: 404 });
+    if (url.endsWith('/mms/video/reuploaded')) return new Response(encrypted);
+    return undefined;
+  }, async () => {
+    const recovered = await downloadViewOnceBuffer(inspected, {
+      quotedMessage,
+      ctx: {
+        botJid: 'bot@s.whatsapp.net',
+        chatJid: GROUP,
+        quoted: {
+          message: quotedMessage,
+          stanzaId: QUOTED_ID,
+          remoteJid: GROUP,
+          participant: SENDER,
+        },
+      },
+      sock: {
+        async updateMediaMessage(message) {
+          requests.push(message.key);
+          const updated = structuredClone(message);
+          const inner = updated.message.viewOnceMessageV2.message.videoMessage;
+          inner.directPath = '/mms/video/reuploaded';
+          inner.url = 'https://mmg.whatsapp.net/mms/video/reuploaded';
+          return updated;
+        },
+      },
+    });
+    assert.deepEqual(recovered, VIDEO);
+  });
+
+  assert.deepEqual(requests, [
+    { id: QUOTED_ID, remoteJid: GROUP, participant: SENDER, fromMe: false },
+  ]);
+});
+
+test('missing media location without a usable re-upload key fails retrieval', async () => {
+  const { mediaKey } = await encryptMedia(IMAGE, 'image');
+  const quotedMessage = quotedImage({ mediaKey });
+  const inspected = inspectViewOnceMessage(quotedMessage);
+
+  await assert.rejects(
+    () => downloadViewOnceBuffer(inspected, { quotedMessage, sock: {} }),
+    (error) => {
+      assert.equal(error instanceof CommandError, true);
+      assert.equal(error.message, RETRIEVAL_FAILED);
+      return true;
+    },
+  );
 });
 
 test('inspectViewOnceMessage unwraps view-once wrappers, ephemeral nesting and flagged media', () => {
@@ -349,6 +832,19 @@ test('!vv2 sends supported video and voice to the owner without touching the ori
   assert.equal(videoCase.replies.length, 0);
   assert.equal(videoCase.sent[0].jid, OWNER);
   assert.equal(videoCase.sent[0].content.video, VIDEO);
+
+  const audioCase = context({
+    quoted: { message: quotedAudio(), participant: SENDER },
+    downloadViewOnce: async () => AUDIO,
+  });
+  await command.execute(audioCase.ctx);
+  assert.equal(audioCase.contents.length, 0);
+  assert.equal(audioCase.replies.length, 0);
+  assert.equal(audioCase.sent[0].jid, OWNER);
+  assert.equal(audioCase.sent[0].content.audio, AUDIO);
+  assert.equal(audioCase.sent[0].content.ptt, false);
+  assert.equal(audioCase.sent[1].jid, OWNER);
+  assert.match(audioCase.sent[1].content.text, /Recovered view-once audio/);
 
   const voiceCase = context({
     quoted: { message: quotedAudio({ ptt: true }), participant: SENDER },

@@ -113,6 +113,68 @@ function closeCode(lastDisconnect) {
   );
 }
 
+function messageKeyCacheId(key, participant = key?.participant) {
+  const remoteJid = normalizeJid(key?.remoteJid);
+  if (!key?.id || !remoteJid) return null;
+  if (remoteJid.endsWith('@g.us')) {
+    const groupParticipant = normalizeJid(participant);
+    return groupParticipant
+      ? JSON.stringify([remoteJid, groupParticipant, key.id])
+      : null;
+  }
+  return JSON.stringify([remoteJid, key.id]);
+}
+
+export function createSentMessageCache({
+  maxEntries = 200,
+  ttlMs = 60 * 60 * 1000,
+  now = Date.now,
+} = {}) {
+  if (!Number.isInteger(maxEntries) || maxEntries < 1) {
+    throw new RangeError('maxEntries must be a positive integer');
+  }
+  if (!Number.isFinite(ttlMs) || ttlMs < 1) {
+    throw new RangeError('ttlMs must be a positive number');
+  }
+
+  const entries = new Map();
+  const cleanup = () => {
+    const time = now();
+    for (const [id, entry] of entries) {
+      if (entry.expiresAt <= time) entries.delete(id);
+    }
+    return entries.size;
+  };
+
+  return {
+    get(id) {
+      const entry = entries.get(id);
+      if (!entry) return undefined;
+      if (entry.expiresAt <= now()) {
+        entries.delete(id);
+        return undefined;
+      }
+      return entry.message;
+    },
+    set(id, message) {
+      if (!id || !message) return false;
+      cleanup();
+      entries.delete(id);
+      entries.set(id, { message, expiresAt: now() + ttlMs });
+      while (entries.size > maxEntries) entries.delete(entries.keys().next().value);
+      return true;
+    },
+    cleanup,
+    clear() {
+      entries.clear();
+    },
+    get size() {
+      cleanup();
+      return entries.size;
+    },
+  };
+}
+
 export class ConnectionManager extends EventEmitter {
   constructor({ config, logger, getCommandCount } = {}) {
     super();
@@ -120,6 +182,14 @@ export class ConnectionManager extends EventEmitter {
     this.logger = logger;
     this.getCommandCount = typeof getCommandCount === 'function' ? getCommandCount : null;
     this.socket = null;
+    this.sentMessages = createSentMessageCache({
+      maxEntries: config?.soundSticker?.resendCacheSize ?? 200,
+      ttlMs: config?.soundSticker?.resendCacheTtlMs ?? 60 * 60 * 1000,
+    });
+    this.messageKeys = createSentMessageCache({
+      maxEntries: 5000,
+      ttlMs: 14 * 24 * 60 * 60 * 1000,
+    });
     this.state = 'idle';
     this.started = false;
     this.stopping = false;
@@ -200,6 +270,7 @@ export class ConnectionManager extends EventEmitter {
       defaultQueryTimeoutMs: 60000,
       connectTimeoutMs: 60000,
       keepAliveIntervalMs: 30000,
+      getMessage: async (key) => this.getMessage(key),
     });
 
     if (this.stopping) {
@@ -210,6 +281,7 @@ export class ConnectionManager extends EventEmitter {
       }
       return;
     }
+    this._trackSocketMessageKeys(socket);
     this._replaceSocket(socket);
     this.pairingRequested = false;
     this.pairingFailed = false;
@@ -379,6 +451,7 @@ export class ConnectionManager extends EventEmitter {
     const socket = this.socket;
     this.socket = null;
     if (!socket) return;
+    this.messageKeys.clear();
     try {
       socket.ev.removeAllListeners();
     } catch {
@@ -421,6 +494,8 @@ export class ConnectionManager extends EventEmitter {
     this.stopping = true;
     this.started = false;
     this._clearTimers();
+    this.sentMessages.clear();
+    this.messageKeys.clear();
     await this._awaitOwnerNotify();
     const socket = this.socket;
     this._disposeSocket();
@@ -445,6 +520,42 @@ export class ConnectionManager extends EventEmitter {
     this._resetOwnerNotifyGate();
     this._setState('idle');
     await this.start();
+  }
+
+  rememberSent(id, message) {
+    return this.sentMessages.set(id, message);
+  }
+
+  getMessage(key) {
+    return this.sentMessages.get(key?.id);
+  }
+
+  rememberMessageKey(key, { participant = key?.participant, socket } = {}) {
+    if (socket && this.socket !== socket) return false;
+    const cacheId = messageKeyCacheId(key, participant);
+    if (!cacheId) return false;
+    return this.messageKeys.set(cacheId, { ...key, remoteJid: normalizeJid(key.remoteJid) });
+  }
+
+  getMessageKey(key) {
+    const cacheId = messageKeyCacheId(key);
+    return cacheId ? this.messageKeys.get(cacheId) : undefined;
+  }
+
+  _trackSocketMessageKeys(socket) {
+    if (typeof socket?.sendMessage !== 'function') return;
+    const sendMessage = socket.sendMessage.bind(socket);
+    socket.sendMessage = async (...args) => {
+      const sent = await sendMessage(...args);
+      if (this.socket === socket) {
+        const key = sent?.key;
+        this.rememberMessageKey(key, {
+          participant: key?.participant || (key?.fromMe === true ? socket.user?.id : undefined),
+          socket,
+        });
+      }
+      return sent;
+    };
   }
 
   _resolveCommandCount() {

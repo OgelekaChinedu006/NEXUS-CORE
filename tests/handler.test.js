@@ -56,9 +56,11 @@ function makeGroupMeta(botAdmin = false) {
 
 function makeSocket(groupMeta = makeGroupMeta(), user = { id: BOT }) {
   const sent = [];
+  const removed = [];
   return {
     user,
     sent,
+    removed,
     ev: {
       on() {},
       off() {},
@@ -71,7 +73,8 @@ function makeSocket(groupMeta = makeGroupMeta(), user = { id: BOT }) {
     async groupMetadata() {
       return groupMeta;
     },
-    async groupParticipantsUpdate() {
+    async groupParticipantsUpdate(jid, targets, action) {
+      if (action === 'remove') removed.push(...targets);
       return [];
     },
   };
@@ -146,6 +149,115 @@ function createHarness(t, { commands = [makeCommand()], config = {}, groupMeta, 
   return { db, socket, handler, games: handler.games };
 }
 
+test('command context preserves the cached fromMe key for private quoted messages', async (t) => {
+  for (const fromMe of [true, false]) {
+    let receivedKey;
+    const command = makeCommand({
+      name: 'quote-key',
+      usage: 'quote-key',
+      permissions: ['owner'],
+      async execute(ctx) {
+        receivedKey = ctx.quoted.key;
+      },
+    });
+    const { handler, socket } = createHarness(t, { commands: [command] });
+    const originalKey = {
+      id: `quoted-private-${fromMe}`,
+      remoteJid: OWNER,
+      fromMe,
+    };
+    const messageKeys = new Map();
+    handler.connection.rememberMessageKey = (key) => {
+      messageKeys.set(`${key.remoteJid}:${key.id}`, key);
+    };
+    handler.connection.getMessageKey = (key) => {
+      return messageKeys.get(`${key.remoteJid}:${key.id}`);
+    };
+    await handler.handleUpsert(socket, {
+      messages: [{ key: originalKey, message: { conversation: 'previous message' } }],
+      type: 'append',
+    });
+
+    await handler.processMessage(socket, {
+      key: {
+        id: `quote-command-${fromMe}`,
+        remoteJid: OWNER,
+        fromMe: false,
+      },
+      message: {
+        extendedTextMessage: {
+          text: '!quote-key',
+          contextInfo: {
+            stanzaId: originalKey.id,
+            remoteJid: OWNER,
+            quotedMessage: { imageMessage: { viewOnce: true } },
+          },
+        },
+      },
+    });
+    assert.deepEqual(receivedKey, originalKey);
+  }
+});
+
+test('group quote lookup includes the quoted participant when message IDs collide', async (t) => {
+  let receivedKey;
+  const command = makeCommand({
+    name: 'group-quote-key',
+    usage: 'group-quote-key',
+    async execute(ctx) {
+      receivedKey = ctx.quoted.key;
+    },
+  });
+  const { handler, socket } = createHarness(t, { commands: [command] });
+  const messageKeys = new Map();
+  const cacheId = (key) => JSON.stringify([
+    key.remoteJid,
+    key.participant || '',
+    key.id,
+  ]);
+  handler.connection.rememberMessageKey = (key) => {
+    messageKeys.set(cacheId(key), key);
+  };
+  handler.connection.getMessageKey = (key) => messageKeys.get(cacheId(key));
+  const quotedId = 'same-group-stanza';
+  const firstKey = {
+    id: quotedId,
+    remoteJid: GROUP,
+    participant: MEMBER,
+    fromMe: false,
+  };
+  const secondKey = {
+    id: quotedId,
+    remoteJid: GROUP,
+    participant: ADMIN,
+    fromMe: false,
+  };
+  await handler.handleUpsert(socket, {
+    messages: [
+      { key: firstKey, message: { conversation: 'first message' } },
+      { key: secondKey, message: { conversation: 'second message' } },
+    ],
+    type: 'append',
+  });
+
+  await handler.processMessage(socket, {
+    key: { id: 'group-quote-command', remoteJid: GROUP, participant: MEMBER, fromMe: false },
+    message: {
+      extendedTextMessage: {
+        text: '!group-quote-key',
+        contextInfo: {
+          stanzaId: quotedId,
+          remoteJid: GROUP,
+          participant: ADMIN,
+          quotedMessage: { imageMessage: { viewOnce: true } },
+        },
+      },
+    },
+  });
+
+  assert.deepEqual(receivedKey, secondKey);
+});
+
 test('bot messages, status broadcasts and newsletters are ignored', async (t) => {
   const { socket, handler } = createHarness(t);
   await handler.processMessage(socket, makeMessage({ fromMe: true }));
@@ -174,6 +286,211 @@ test('duplicate message IDs and duplicate unknown-command notices are throttled'
 
   await handler.processMessage(socket, makeMessage({ id: 'DUP2', text: '!unknown' }));
   assert.equal(socket.sent.length, 1);
+});
+
+function groupStatusMessage({
+  id = 'GS1',
+  author = MEMBER,
+  participantAlt,
+  content = { conversation: 'group status' },
+} = {}) {
+  return {
+    key: {
+      id,
+      remoteJid: GROUP,
+      participant: author,
+      ...(participantAlt ? { participantAlt } : {}),
+      fromMe: false,
+    },
+    message: {
+      groupStatusMessageV2: { message: content },
+    },
+  };
+}
+
+test('Group Status publications use the revoke relay and never enter ordinary message handling', async (t) => {
+  const { db, socket, handler } = createHarness(t, { groupMeta: makeGroupMeta(true) });
+  const relays = [];
+  socket.relayMessage = async (jid, message, options) => {
+    relays.push({ jid, message, options });
+  };
+  db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'mercy' });
+
+  const types = [
+    { conversation: 'text status' },
+    { extendedTextMessage: { text: 'extended text status' } },
+    { imageMessage: { caption: 'image status' } },
+    { videoMessage: { caption: 'video status' } },
+    { audioMessage: { ptt: true } },
+  ];
+  await handler.handleUpsert(socket, {
+    type: 'notify',
+    messages: types.map((content, index) => groupStatusMessage({
+      id: `GSTYPE${index}`,
+      content,
+    })),
+  });
+  await handler.handleUpsert(socket, {
+    type: 'notify',
+    messages: [makeMessage({ id: 'ORDINARY-WITH-RUNE', text: 'ordinary text' })],
+  });
+
+  assert.equal(relays.length, types.length);
+  assert.ok(relays.every(({ jid }) => jid === GROUP));
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'groupstatus'), 0);
+  assert.ok(!socket.sent.some(({ content }) => content?.delete));
+});
+
+test('Group Status admin and superadmin authors are exempt', async (t) => {
+  const { db, socket, handler } = createHarness(t, { groupMeta: makeGroupMeta(true) });
+  const relays = [];
+  socket.relayMessage = async (...args) => relays.push(args);
+  db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'exile' });
+
+  await handler.handleUpsert(socket, {
+    type: 'notify',
+    messages: [groupStatusMessage({ id: 'GS-ADMIN', author: ADMIN })],
+  });
+
+  assert.equal(relays.length, 0);
+  assert.equal(db.runes.getViolationCount(GROUP, ADMIN, 'groupstatus'), 0);
+  assert.deepEqual(socket.removed, []);
+});
+
+test('Group Status preserves the author LID in revoke payloads and Rune accounting', async (t) => {
+  const meta = makeGroupMeta(true);
+  const authorLid = '551199999999@lid';
+  meta.participants[0] = { id: MEMBER, lid: authorLid };
+  const { db, socket, handler } = createHarness(t, { groupMeta: meta });
+  const relays = [];
+  socket.relayMessage = async (jid, message, options) => {
+    relays.push({ jid, message, options });
+  };
+  db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'grace' });
+
+  await handler.handleUpsert(socket, {
+    type: 'notify',
+    messages: [groupStatusMessage({
+      id: 'GS-LID',
+      author: authorLid,
+      participantAlt: MEMBER,
+    })],
+  });
+
+  assert.equal(relays[0].message.protocolMessage.key.participant, authorLid);
+  assert.equal(db.runes.getViolationCount(GROUP, authorLid, 'groupstatus'), 1);
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'groupstatus'), 0);
+});
+
+test('Group Status does not claim revocation when the bot is not an admin', async (t) => {
+  const { db, socket, handler } = createHarness(t, { groupMeta: makeGroupMeta(false) });
+  let relayCount = 0;
+  socket.relayMessage = async () => { relayCount += 1; };
+  db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'mercy' });
+
+  await handler.handleUpsert(socket, {
+    type: 'notify',
+    messages: [groupStatusMessage({ id: 'GS-NO-ADMIN' })],
+  });
+
+  assert.equal(relayCount, 0);
+  assert.ok(socket.sent.some(({ content }) => /not a group admin/i.test(content?.text || '')));
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'groupstatus'), 0);
+});
+
+test('Group Status modes reuse Mercy, Grace and Exile enforcement', async (t) => {
+  const mercy = createHarness(t, { groupMeta: makeGroupMeta(true) });
+  mercy.db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'mercy' });
+  const mercyRelays = [];
+  mercy.socket.relayMessage = async (...args) => mercyRelays.push(args);
+  await mercy.handler.handleUpsert(mercy.socket, {
+    type: 'notify',
+    messages: [
+      groupStatusMessage({ id: 'GS-MERCY-1' }),
+      groupStatusMessage({ id: 'GS-MERCY-2' }),
+    ],
+  });
+  assert.equal(mercyRelays.length, 2);
+  assert.equal(mercy.socket.removed.length, 0);
+  assert.equal(mercy.socket.sent.filter(({ content }) => /MERCY/.test(content?.text || '')).length, 1);
+
+  const grace = createHarness(t, { groupMeta: makeGroupMeta(true) });
+  grace.db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'grace' });
+  grace.socket.relayMessage = async () => {};
+  for (let index = 1; index <= 4; index += 1) {
+    await grace.handler.handleUpsert(grace.socket, {
+      type: 'notify',
+      messages: [groupStatusMessage({ id: `GS-GRACE-${index}` })],
+    });
+  }
+  assert.deepEqual(grace.socket.removed, [MEMBER]);
+  assert.equal(grace.db.runes.getViolationCount(GROUP, MEMBER, 'groupstatus'), 0);
+
+  const exile = createHarness(t, { groupMeta: makeGroupMeta(true) });
+  exile.db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'exile' });
+  exile.socket.relayMessage = async () => {};
+  await exile.handler.handleUpsert(exile.socket, {
+    type: 'notify',
+    messages: [groupStatusMessage({ id: 'GS-EXILE' })],
+  });
+  assert.deepEqual(exile.socket.removed, [MEMBER]);
+});
+
+test('duplicate Group Status events are revoked and enforced only once', async (t) => {
+  const { db, socket, handler } = createHarness(t, { groupMeta: makeGroupMeta(true) });
+  db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'grace' });
+  let relayCount = 0;
+  socket.relayMessage = async () => {
+    relayCount += 1;
+    throw new Error('relay refused');
+  };
+  const duplicate = groupStatusMessage({ id: 'GS-DUPLICATE' });
+
+  await handler.handleUpsert(socket, { type: 'notify', messages: [duplicate, duplicate] });
+
+  assert.equal(relayCount, 1);
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'groupstatus'), 1);
+});
+
+test('Group Status metadata and author failures fail closed; personal Status Mention Rune remains active', async (t) => {
+  const { db, socket, handler } = createHarness(t, { groupMeta: makeGroupMeta(true) });
+  db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'mercy' });
+  socket.groupMetadata = async () => {
+    throw new Error('metadata unavailable');
+  };
+  let relayCount = 0;
+  socket.relayMessage = async () => { relayCount += 1; };
+
+  await handler.handleUpsert(socket, {
+    type: 'notify',
+    messages: [
+      groupStatusMessage({ id: 'GS-NO-META' }),
+      groupStatusMessage({ id: 'GS-NO-AUTHOR', author: null }),
+      {
+        key: { id: 'GS-NO-GROUP', remoteJid: MEMBER, fromMe: false },
+        message: { groupStatusMessageV2: { message: { conversation: '!echo must-not-run' } } },
+      },
+    ],
+  });
+  assert.equal(relayCount, 0);
+  assert.ok(!socket.sent.some(({ content }) => /echo:must-not-run/.test(content?.text || '')));
+
+  db.runes.setSetting(GROUP, 'mention', { enabled: true, mode: 'mercy' });
+  socket.groupMetadata = async () => makeGroupMeta(true);
+  await handler.handleUpsert(socket, {
+    type: 'notify',
+    messages: [{
+      key: { id: 'PERSONAL-STATUS-MENTION', remoteJid: 'status@broadcast', participant: MEMBER },
+      message: {
+        extendedTextMessage: {
+          text: 'status mention of group',
+          contextInfo: { groupMentions: [{ groupJid: GROUP, groupSubject: 'Test Domain' }] },
+        },
+      },
+    }],
+  });
+  assert.ok(socket.sent.some(({ content }) => /MENTION RUNE/.test(content?.text || '')));
+  assert.equal(relayCount, 0);
 });
 
 test('commands receive parsed arguments and a complete context', async (t) => {

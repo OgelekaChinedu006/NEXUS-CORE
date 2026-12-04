@@ -105,7 +105,7 @@ test('every roadmap priority command is implemented and loadable', async () => {
 
 test('atlas-rune commands load exactly once from commands/atlas-rune', async () => {
   const loaded = await registry();
-  const runeNames = ['linkrune', 'mentionrune', 'spamrune', 'botrune', 'callrune'];
+  const runeNames = ['linkrune', 'mentionrune', 'spamrune', 'botrune', 'callrune', 'groupstatusrune'];
   const categories = loaded.categories();
   const atlas = categories.find((category) => category.id === 'atlas-rune');
   assert.ok(atlas);

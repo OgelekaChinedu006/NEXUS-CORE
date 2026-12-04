@@ -467,6 +467,28 @@ export function createConfig(env = process.env) {
       timeoutMs: int(env.MEDIA_TIMEOUT_MS, 45000, { min: 5000, max: 120000 }),
       waifuApiUrl: (env.WAIFU_API_URL || 'https://api.waifu.pics').replace(/\/+$/, ''),
     }),
+    soundSticker: Object.freeze({
+      maxDurationSeconds: int(env.SOUND_STICKER_MAX_SECONDS, 25, { min: 1, max: 60 }),
+      maxInputBytes: int(env.SOUND_STICKER_MAX_INPUT_BYTES, 64 * 1024 * 1024, {
+        min: 1024 * 1024,
+        max: 200 * 1024 * 1024,
+      }),
+      maxStickerBytes: 500 * 1024,
+      maxAudioBytes: 2 * 1024 * 1024,
+      maxConcurrent: int(env.SOUND_STICKER_MAX_CONCURRENT, 1, { min: 1, max: 4 }),
+      processTimeoutMs: int(env.SOUND_STICKER_PROCESS_TIMEOUT_MS, 60000, {
+        min: 1000,
+        max: 90000,
+      }),
+      jobTimeoutMs: int(env.SOUND_STICKER_JOB_TIMEOUT_MS, 110000, {
+        min: 10000,
+        max: 115000,
+      }),
+      ffmpegPath: String(env.FFMPEG_PATH || 'ffmpeg'),
+      ffprobePath: String(env.FFPROBE_PATH || 'ffprobe'),
+      resendCacheSize: 200,
+      resendCacheTtlMs: 60 * 60 * 1000,
+    }),
     translation: Object.freeze({
       apiUrl: (env.TRANSLATE_API_URL || '').replace(/\/+$/, ''),
       apiKey: env.TRANSLATE_API_KEY || '',

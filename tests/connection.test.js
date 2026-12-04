@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   computeBackoff,
   ConnectionManager,
+  createSentMessageCache,
   buildConnectionSuccessMessage,
   notifyOwnerConnectionSuccess,
   resolvePrivateOwnerJid,
@@ -32,6 +33,26 @@ test('computeBackoff normalizes invalid attempts and never returns a negative de
   assert.equal(computeBackoff(Number.NaN, options), 1000);
 });
 
+test('sent-message cache expires entries, cleans stale values, and evicts oldest entries', () => {
+  let now = 0;
+  const cache = createSentMessageCache({ maxEntries: 2, ttlMs: 10, now: () => now });
+  const first = { conversation: 'first' };
+  cache.set('1', first);
+  cache.set('2', { conversation: 'second' });
+  now = 1;
+  cache.set('3', { conversation: 'third' });
+  assert.equal(cache.size, 2);
+  assert.equal(cache.get('1'), undefined);
+  assert.deepEqual(cache.get('2'), { conversation: 'second' });
+  now = 10;
+  assert.equal(cache.cleanup(), 1);
+  assert.equal(cache.get('2'), undefined);
+  now = 11;
+  assert.equal(cache.cleanup(), 0);
+  cache.clear();
+  assert.equal(cache.size, 0);
+});
+
 test('ConnectionManager starts idle and stop is idempotent', async () => {
   const manager = new ConnectionManager({
     config: {
@@ -52,7 +73,159 @@ test('ConnectionManager starts idle and stop is idempotent', async () => {
   assert.deepEqual(states, ['closed']);
 });
 
+test('ConnectionManager retains and retrieves sent messages for Baileys resends', async () => {
+  const manager = createTestManager();
+  const message = { stickerMessage: { fileSha256: Buffer.alloc(32, 1) } };
+  assert.equal(manager.rememberSent('sticker-id', message), true);
+  assert.equal(manager.getMessage({ id: 'sticker-id' }), message);
+  assert.equal(manager.getMessage({ id: 'unknown' }), undefined);
+  await manager.stop();
+  assert.equal(manager.getMessage({ id: 'sticker-id' }), undefined);
+});
+
+test('ConnectionManager caches exact inbound and outbound message keys for quote reconstruction', async () => {
+  const manager = createTestManager();
+  for (const fromMe of [true, false]) {
+    const key = {
+      id: `private-quote-${fromMe}`,
+      remoteJid: OWNER,
+      fromMe,
+    };
+    assert.equal(manager.rememberMessageKey(key), true);
+    assert.deepEqual(manager.getMessageKey(key), key);
+  }
+
+  const socket = createFakeSocket({
+    sendImpl: async (jid) => ({
+      key: { id: 'sent-private-quote', remoteJid: jid, fromMe: true },
+    }),
+  });
+  manager._trackSocketMessageKeys(socket);
+  manager._replaceSocket(socket);
+  await socket.sendMessage(OWNER, { text: 'outgoing' });
+  assert.deepEqual(
+    manager.getMessageKey({ id: 'sent-private-quote', remoteJid: OWNER }),
+    { id: 'sent-private-quote', remoteJid: OWNER, fromMe: true },
+  );
+
+  await manager.stop();
+  assert.equal(manager.getMessageKey({ id: 'private-quote-true', remoteJid: OWNER }), undefined);
+});
+
+test('group message-key cache disambiguates participants and preserves private lookup', async () => {
+  const manager = createTestManager();
+  const first = {
+    id: 'same-group-message-id',
+    remoteJid: GROUP,
+    participant: 'first-member@s.whatsapp.net',
+    fromMe: false,
+  };
+  const second = {
+    id: 'same-group-message-id',
+    remoteJid: GROUP,
+    participant: 'second-member@s.whatsapp.net',
+    fromMe: false,
+  };
+
+  assert.equal(manager.rememberMessageKey(first), true);
+  assert.equal(manager.rememberMessageKey(second), true);
+  assert.deepEqual(manager.getMessageKey({
+    id: first.id,
+    remoteJid: GROUP,
+    participant: first.participant,
+  }), first);
+  assert.deepEqual(manager.getMessageKey({
+    id: second.id,
+    remoteJid: GROUP,
+    participant: second.participant,
+  }), second);
+  assert.equal(manager.getMessageKey({ id: first.id, remoteJid: GROUP }), undefined);
+
+  const privateKey = { id: 'same-private-id', remoteJid: OWNER, fromMe: false };
+  assert.equal(manager.rememberMessageKey(privateKey), true);
+  assert.deepEqual(manager.getMessageKey({ id: privateKey.id, remoteJid: OWNER }), privateKey);
+  await manager.stop();
+});
+
+test('group outbound messages are indexed by the socket user without fabricating a key participant', async () => {
+  const manager = createTestManager();
+  const socket = createFakeSocket({
+    sendImpl: async (jid) => ({
+      key: { id: 'sent-group-quote', remoteJid: jid, fromMe: true },
+    }),
+  });
+  socket.user = { id: BOT };
+  manager._trackSocketMessageKeys(socket);
+  manager._replaceSocket(socket);
+
+  await socket.sendMessage(GROUP, { text: 'outgoing group message' });
+  assert.deepEqual(manager.getMessageKey({
+    id: 'sent-group-quote',
+    remoteJid: GROUP,
+    participant: BOT,
+  }), { id: 'sent-group-quote', remoteJid: GROUP, fromMe: true });
+  assert.equal(manager.getMessageKey({
+    id: 'sent-group-quote',
+    remoteJid: GROUP,
+    participant: 'other-member@s.whatsapp.net',
+  }), undefined);
+  await manager.stop();
+});
+
+test('socket replacement clears old message keys and rejects late old-socket captures', async () => {
+  const manager = createTestManager();
+  const previous = createFakeSocket({
+    sendImpl: async () => ({
+      key: {
+        id: 'old-socket-message',
+        remoteJid: GROUP,
+        fromMe: true,
+      },
+    }),
+  });
+  previous.user = { id: BOT };
+  manager._trackSocketMessageKeys(previous);
+  manager._replaceSocket(previous);
+  await previous.sendMessage(GROUP, { text: 'before replacement' });
+  assert.ok(manager.getMessageKey({
+    id: 'old-socket-message',
+    remoteJid: GROUP,
+    participant: BOT,
+  }));
+
+  const next = createFakeSocket();
+  manager._trackSocketMessageKeys(next);
+  manager._replaceSocket(next);
+  assert.equal(manager.messageKeys.size, 0);
+  assert.equal(manager.getMessageKey({
+    id: 'old-socket-message',
+    remoteJid: GROUP,
+    participant: BOT,
+  }), undefined);
+
+  await previous.sendMessage(GROUP, { text: 'late old-socket result' });
+  assert.equal(manager.messageKeys.size, 0);
+  assert.equal(manager.rememberMessageKey({
+    id: 'late-old-inbound',
+    remoteJid: GROUP,
+    participant: 'member@s.whatsapp.net',
+    fromMe: false,
+  }, { socket: previous }), false);
+
+  const currentKey = {
+    id: 'current-socket-message',
+    remoteJid: GROUP,
+    participant: 'member@s.whatsapp.net',
+    fromMe: false,
+  };
+  assert.equal(manager.rememberMessageKey(currentKey, { socket: next }), true);
+  assert.deepEqual(manager.getMessageKey(currentKey), currentKey);
+  await manager.stop();
+});
+
 const OWNER = '2349159530797@s.whatsapp.net';
+const GROUP = '120363000000000000@g.us';
+const BOT = 'bot@s.whatsapp.net';
 
 function createCapturingLogger() {
   const warnings = [];

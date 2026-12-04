@@ -36,6 +36,7 @@ async function main() {
   let db = null;
   let handler = null;
   let connection = null;
+  let services = null;
   let shuttingDown = false;
 
   const shutdown = async (signal, exitCode = 0) => {
@@ -48,6 +49,7 @@ async function main() {
     logger.info(`${signal} received; releasing the vessel gracefully.`);
     try {
       handler?.shutdown();
+      await services?.soundSticker?.dispose();
       if (connection) await connection.stop();
     } catch (error) {
       logger.error(`Shutdown error: ${error.message}`);
@@ -75,7 +77,7 @@ async function main() {
   try {
     db = new NexusDatabase(config.dbPath);
     const registry = await loadCommands(config.commandsDir, logger);
-    const services = createServices(config, logger);
+    services = createServices(config, logger);
     connection = new ConnectionManager({
       config,
       logger,
@@ -110,6 +112,7 @@ async function main() {
     await connection.start();
   } catch (error) {
     lock.release();
+    await services?.soundSticker?.dispose();
     try {
       db?.close();
     } catch {

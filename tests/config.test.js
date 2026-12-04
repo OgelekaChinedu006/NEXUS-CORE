@@ -90,3 +90,26 @@ test('createConfig clamps reconnect settings used by the VPS supervisor', () => 
   assert.equal(config.reconnect.maxDelayMs, 300000);
   assert.equal(config.reconnect.maxAttempts, 1);
 });
+
+test('createConfig applies bounded sound-sticker defaults and overrides', () => {
+  const defaults = createConfig({});
+  assert.equal(defaults.soundSticker.maxDurationSeconds, 25);
+  assert.equal(defaults.soundSticker.maxInputBytes, 64 * 1024 * 1024);
+  assert.equal(defaults.soundSticker.maxConcurrent, 1);
+  assert.equal(defaults.soundSticker.maxStickerBytes, 500 * 1024);
+
+  const configured = createConfig({
+    SOUND_STICKER_MAX_SECONDS: '90',
+    SOUND_STICKER_MAX_INPUT_BYTES: '999999999',
+    SOUND_STICKER_MAX_CONCURRENT: '8',
+    SOUND_STICKER_PROCESS_TIMEOUT_MS: '999999',
+    FFMPEG_PATH: '/opt/media/ffmpeg',
+    FFPROBE_PATH: '/opt/media/ffprobe',
+  });
+  assert.equal(configured.soundSticker.maxDurationSeconds, 60);
+  assert.equal(configured.soundSticker.maxInputBytes, 200 * 1024 * 1024);
+  assert.equal(configured.soundSticker.maxConcurrent, 4);
+  assert.equal(configured.soundSticker.processTimeoutMs, 90000);
+  assert.equal(configured.soundSticker.ffmpegPath, '/opt/media/ffmpeg');
+  assert.equal(configured.soundSticker.ffprobePath, '/opt/media/ffprobe');
+});

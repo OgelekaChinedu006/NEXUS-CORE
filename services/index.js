@@ -9,6 +9,7 @@ import { OdinService } from './odin.js';
 import { OmenService } from './omen.js';
 import { SageService } from './sage.js';
 import { IsisService } from './isis.js';
+import { SoundStickerService } from './sound-sticker.js';
 
 
 export function createServices(config, logger) {
@@ -20,6 +21,7 @@ export function createServices(config, logger) {
     sage: new SageService(config, logger),
     isis: new IsisService(config, logger),
     media: new MediaService(config, logger),
+    soundSticker: new SoundStickerService(config, logger),
     anime: new AnimeService(logger),
     weather: new WeatherService(config),
     translation: new TranslationService(config),

@@ -32,8 +32,10 @@ import {
   detectGroupMention,
   detectLink,
   enforceRuneViolation,
+  extractGroupStatusPublication,
   handleCallRune,
   isExemptFromRunes,
+  revokeGroupStatus,
   STATUS_DELETION_UNSUPPORTED,
 } from '../lib/rune-engine.js';
 import { GLOBAL_RUNE_SCOPE, resolveRuneSetting } from '../lib/runes.js';
@@ -367,6 +369,19 @@ class MessageHandler {
     if (!Array.isArray(messages)) return;
     for (const message of messages) {
       try {
+        this.connection?.rememberMessageKey?.(message?.key, { socket });
+        const groupStatus = extractGroupStatusPublication(message);
+        if (groupStatus) {
+          if (isJidGroup(groupStatus.groupJid)
+            && (type === 'notify' || (type === 'append' && isRecentMessage(message)))) {
+            await this.handleGroupStatus(socket, message, groupStatus);
+          } else if (!isJidGroup(groupStatus.groupJid)) {
+            this.logger.warn(
+              `Group Status ignored because its original group JID is missing (message ${message?.key?.id || 'unknown'}).`,
+            );
+          }
+          continue;
+        }
         if (isStatusBroadcastJid(message?.key?.remoteJid)) {
           this.statusCache.observe(message);
           await this.handleStatusGroupMention(socket, message);
@@ -378,6 +393,87 @@ class MessageHandler {
         this.logger.error(`Message processing failure: ${error.message}`);
       }
     }
+  }
+
+  async handleGroupStatus(socket, msg, publication) {
+    const { groupJid, messageId, authorJid } = publication;
+    if (!groupJid || !messageId || !authorJid) {
+      this.logger.warn(
+        `Group Status ignored because its group, message ID, or author is missing (message ${msg?.key?.id || 'unknown'}).`,
+      );
+      return;
+    }
+
+    const setting = resolveRuneSetting(this.db, groupJid, 'groupstatus');
+    if (!setting.enabled) return;
+
+    const groupMeta = await this.getGroupMetadata(socket, groupJid, { force: true });
+    if (!groupMeta || !Array.isArray(groupMeta.participants)) {
+      this.logger.warn(`Group Status ignored because metadata for ${groupJid} is unavailable.`);
+      return;
+    }
+
+    const senderIds = identityJids(groupMeta, authorJid);
+    const isOwner = Boolean(
+      this.config.ownerJid && senderIds.includes(normalizeJid(this.config.ownerJid)),
+    );
+    const isSudo = senderIds.some((id) => this.db.isOperator(id));
+    const isAdmin = isGroupAdmin(groupMeta, authorJid);
+    const isAlly = senderIds.some((id) => this.db.isAlly(groupJid, id));
+    const botJid = normalizeJid(socket.user?.id);
+
+    if (isExemptFromRunes({
+      senderJid: authorJid,
+      botJid,
+      ownerJid: this.config.ownerJid,
+      groupMeta,
+      groupJid,
+      db: this.db,
+      isOwner,
+      isSudo,
+      isAdmin,
+      isAlly,
+    })) return;
+
+    const eventId = `groupstatus:${groupJid}:${messageId}`;
+    if (!this.db.runes.claimEvent(eventId, 'groupstatus')) return;
+
+    let revokeResult;
+    if (!isBotAdmin(groupMeta, botJid)) {
+      revokeResult = {
+        relaySucceeded: false,
+        deletionConfirmed: false,
+        reason: 'The vessel is not a group admin and cannot revoke Group Status publications.',
+      };
+    } else {
+      revokeResult = await revokeGroupStatus(socket, {
+        groupJid,
+        messageId,
+        authorJid,
+        logger: this.logger,
+      });
+    }
+
+    const extraLines = revokeResult.relaySucceeded
+      ? ['The revoke was relayed; WhatsApp deletion confirmation is unavailable.']
+      : [`Group Status revoke failed: ${revokeResult.reason}`];
+
+    await enforceRuneViolation({
+      db: this.db,
+      sock: socket,
+      logger: this.logger,
+      rune: 'groupstatus',
+      scope: setting.scope,
+      chatJid: groupJid,
+      userJid: authorJid,
+      mode: setting.mode,
+      punishment: setting.punishment,
+      msg,
+      groupMeta,
+      botJid,
+      deleteOffending: false,
+      extraLines,
+    });
   }
 
   async handleCall(socket, event) {
@@ -707,6 +803,16 @@ class MessageHandler {
     command,
   }) {
     const contextInfo = getContextInfo(msg.message);
+    const quotedRemoteJid =
+      normalizeJid(contextInfo?.remoteJid) || normalizeJid(chatJid);
+    const quotedKey =
+      contextInfo?.stanzaId && quotedRemoteJid
+        ? this.connection?.getMessageKey?.({
+            id: contextInfo.stanzaId,
+            remoteJid: quotedRemoteJid,
+            participant: normalizeJid(contextInfo.participant),
+          })
+        : undefined;
     let aborted = false;
     return {
       sock: socket,
@@ -739,6 +845,7 @@ class MessageHandler {
       statusCache: this.statusCache,
       quoted: contextInfo
         ? {
+            ...(quotedKey ? { key: quotedKey } : {}),
             message: contextInfo.quotedMessage || null,
             participant: normalizeJid(contextInfo.participant),
             stanzaId: contextInfo.stanzaId || null,

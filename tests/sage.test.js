@@ -291,6 +291,7 @@ test('createServices registers Sage separately without replacing existing servic
       'odin',
       'omen',
       'sage',
+      'soundSticker',
       'thoth',
       'translation',
       'utilities',

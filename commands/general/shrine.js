@@ -96,6 +96,15 @@ function buildCaption(params) {
   const listedBare = [...shortHeader, ...listedSections].join('\n');
   if (listedBare.length <= CAPTION_LIMIT) return listedBare;
 
+  const shortCategorySections = categories.flatMap((category, index) => [
+    index < 2
+      ? `┣━━〔 ✦ ${category.label.toUpperCase()} 〕`
+      : `┣ ${category.label.toUpperCase()}`,
+    ...category.commands.map((command) => `${prefix}${command.name}`),
+  ]);
+  const compactListed = [...shortHeader, ...shortCategorySections].join('\n');
+  if (compactListed.length <= CAPTION_LIMIT) return compactListed;
+
   const compactSections = [];
   for (const category of categories) {
     compactSections.push(
