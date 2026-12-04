@@ -13,7 +13,6 @@ import {
 } from '../lib/helpers.js';
 import { isGroupAdmin, isBotAdmin, checkPermissions, describePermissions } from '../lib/permissions.js';
 import { allowsAccess, getAccessMode } from '../lib/access-mode.js';
-import { warnUser } from '../lib/moderation.js';
 import { createGameManager } from '../lib/games/manager.js';
 import { createHorusMonitor } from '../lib/horus.js';
 import { createStatusCache, isStatusBroadcastJid } from '../lib/status-echo.js';
@@ -38,6 +37,11 @@ import {
   STATUS_DELETION_UNSUPPORTED,
 } from '../lib/rune-engine.js';
 import { GLOBAL_RUNE_SCOPE, resolveRuneSetting } from '../lib/runes.js';
+import {
+  containsProfanity,
+  enforceProfanityViolation,
+  resolveProfanitySetting,
+} from '../lib/profanity.js';
 
 const WRAPPER_KEYS = [
   'ephemeralMessage',
@@ -229,7 +233,6 @@ class MessageHandler {
     this.rateBuckets = new Map();
     this.cooldowns = new Map();
     this.spamTracker = createSpamTracker();
-    this.securityActions = new Map();
     this.noticeBuckets = new Map();
     this.statusCache = createStatusCache();
     this.joinTracker = createJoinTracker();
@@ -318,9 +321,6 @@ class MessageHandler {
     for (const [key, expiresAt] of this.cooldowns) {
       if (expiresAt < now) this.cooldowns.delete(key);
     }
-    for (const [key, expiresAt] of this.securityActions) {
-      if (expiresAt < now) this.securityActions.delete(key);
-    }
     for (const [key, expiresAt] of this.noticeBuckets) {
       if (expiresAt < now) this.noticeBuckets.delete(key);
     }
@@ -355,6 +355,11 @@ class MessageHandler {
       this.db.runes?.pruneEvents?.(86400);
     } catch (error) {
       this.logger.debug(`Rune event prune failed: ${error.message}`);
+    }
+    try {
+      this.db.profanity?.pruneEvents?.(86400);
+    } catch (error) {
+      this.logger.debug(`Profanity event prune failed: ${error.message}`);
     }
   }
 
@@ -852,7 +857,6 @@ class MessageHandler {
     if (!group) return false;
 
     const senderKeys = identityJids(groupMeta, senderJid);
-    const spamKey = `${chatJid}:${senderKeys[0] || senderJid}`;
     const now = Date.now();
 
     const mentions = getContextInfo(msg.message)?.mentionedJid || [];
@@ -932,18 +936,23 @@ class MessageHandler {
 
     if (isCommand) return false;
 
-    if (group.profanity && this.containsProfanity(text)) {
-      return this.securityAction({
-        socket,
-        msg,
+    const profanitySetting = resolveProfanitySetting(this.db, chatJid);
+    if (profanitySetting.enabled && containsProfanity(text, this.config.security.profanityWords)) {
+      const eventId = `profanity:${chatJid}:${msg.key?.id || ''}`;
+      if (!this.db.profanity.claimEvent(eventId)) return true;
+      await enforceProfanityViolation({
+        db: this.db,
+        sock: socket,
+        logger: this.logger,
         chatJid,
-        senderJid,
-        group,
+        userJid: senderJid,
+        mode: profanitySetting.mode,
+        punishment: profanitySetting.punishment,
+        msg: moderationTargetMessage(msg),
         groupMeta,
         botJid,
-        actionKey: `profanity:${spamKey}`,
-        offense: 'Foul language defiling the domain',
       });
+      return true;
     }
 
     return false;
@@ -1088,53 +1097,6 @@ class MessageHandler {
     if (result.failures?.length) {
       this.logger.warn(`Bot Rune crush incomplete: ${result.failures.join('; ')}`);
     }
-    return true;
-  }
-
-  containsProfanity(text) {
-    const normalized = String(text).toLowerCase();
-    return this.config.security.profanityWords.some((word) => {
-      if (!word) return false;
-      const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      return new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, 'i').test(normalized);
-    });
-  }
-
-  async securityAction({
-    socket,
-    msg,
-    chatJid,
-    senderJid,
-    group,
-    groupMeta,
-    botJid,
-    actionKey,
-    offense,
-  }) {
-    try {
-      if (msg.key) await socket.sendMessage(chatJid, { delete: msg.key });
-    } catch (error) {
-      this.logger.debug(`Security deletion failed: ${error.message}`);
-    }
-
-    if (!this.throttleNotice(actionKey, this.config.security.actionCooldownMs)) {
-      return true;
-    }
-
-    await warnUser({
-      db: this.db,
-      sock: socket,
-      logger: this.logger,
-      group,
-      groupMeta,
-      groupJid: chatJid,
-      targetJid: senderJid,
-      actorJid: botJid,
-      reason: offense,
-      botJid,
-      notify: true,
-      autoKick: true,
-    });
     return true;
   }
 

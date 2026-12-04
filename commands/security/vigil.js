@@ -1,6 +1,7 @@
 import { fullFrame } from '../../lib/formatter.js';
 import { isBotAdmin } from '../../lib/permissions.js';
 import { describeRuneSetting, resolveRuneSetting } from '../../lib/runes.js';
+import { describeProfanitySetting, resolveProfanitySetting } from '../../lib/profanity.js';
 
 export default {
   name: 'vigil',
@@ -17,11 +18,12 @@ export default {
     const spamRune = resolveRuneSetting(ctx.db, ctx.chatJid, 'spam');
     const mentionRune = resolveRuneSetting(ctx.db, ctx.chatJid, 'mention');
     const botRune = resolveRuneSetting(ctx.db, ctx.chatJid, 'bot');
+    const profanityWard = resolveProfanitySetting(ctx.db, ctx.chatJid);
     await ctx.reply(
       fullFrame('👁 VIGIL', [
         `🕸 ANTI-LINK: ${ctx.group?.antilink ? 'ACTIVE' : 'DORMANT'}`,
         `🧿 LINK RUNE: ${describeRuneSetting(linkRune)}`,
-        `🩸 PROFANITY WARD: ${ctx.group?.profanity ? 'ACTIVE' : 'DORMANT'}`,
+        `🩸 PROFANITY WARD: ${describeProfanitySetting(profanityWard)}`,
         `🌊 ANTI-FLOOD: ${ctx.group?.antispam ? 'ACTIVE' : 'DORMANT'}`,
         `🧿 SPAM RUNE: ${describeRuneSetting(spamRune)}`,
         `🧿 MENTION RUNE: ${describeRuneSetting(mentionRune)}`,

@@ -2,6 +2,7 @@ import { fullFrame } from '../../lib/formatter.js';
 import { formatTimestamp, truncate } from '../../lib/helpers.js';
 import { isBotAdmin, isGroupAdmin } from '../../lib/permissions.js';
 import { describeRuneSetting, resolveRuneSetting } from '../../lib/runes.js';
+import { describeProfanitySetting, resolveProfanitySetting } from '../../lib/profanity.js';
 
 export default {
   name: 'territory',
@@ -24,11 +25,12 @@ export default {
     const spamRune = resolveRuneSetting(ctx.db, ctx.chatJid, 'spam');
     const mentionRune = resolveRuneSetting(ctx.db, ctx.chatJid, 'mention');
     const botRune = resolveRuneSetting(ctx.db, ctx.chatJid, 'bot');
+    const profanityWard = resolveProfanitySetting(ctx.db, ctx.chatJid);
     const protections = [
       meta.announce ? 'announcement-only' : 'open speech',
       ctx.group?.antilink ? 'anti-link' : 'links allowed',
       `link rune ${describeRuneSetting(linkRune)}`,
-      ctx.group?.profanity ? 'profanity ward' : 'profanity unwarded',
+      `profanity ward ${describeProfanitySetting(profanityWard)}`,
       ctx.group?.antispam ? 'anti-flood' : 'flood unwarded',
       `spam rune ${describeRuneSetting(spamRune)}`,
       `mention rune ${describeRuneSetting(mentionRune)}`,

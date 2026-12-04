@@ -1542,9 +1542,11 @@ test('generic profanity warnings and lockdown remain independent of runes', asyn
   db.ensureGroup(GROUP, 'Test Domain');
   db.updateGroup(GROUP, { profanity: 1, max_warnings: 3 });
   await handler.processMessage(socket, makeMessage({ id: 'P1', text: 'this is a badword' }));
-  assert.equal(db.countWarnings(GROUP, MEMBER), 1);
+  assert.equal(db.countWarnings(GROUP, MEMBER), 0);
+  assert.equal(db.profanity.getViolationCount(GROUP, MEMBER), 1);
   assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'link'), 0);
-  assert.ok(socket.sent.some((entry) => /JUDGMENT/.test(entry.content.text || '')));
+  assert.ok(socket.sent.some((entry) => /PROFANITY WARD/.test(entry.content.text || '')));
+  assert.ok(!socket.sent.some((entry) => /JUDGMENT/.test(entry.content.text || '')));
 
   const lockdown = (await import('../commands/domain/lockdown.js')).default;
   const { ctx } = runeCtx(db, { sock: socket, args: [] });
