@@ -13,6 +13,8 @@ import {
   quoteSignature,
   sendImageCaption,
   splitCaption,
+  TEXT_RESPONSE_FORMATTING_POLICY,
+  buildTextIdentitySystemPrompt,
 } from '../lib/ai-identity.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -142,6 +144,33 @@ test('fixed identity assets exist and are not rotated', () => {
   }
 });
 
+test('shared WhatsApp formatting supplements every text identity without replacing its instructions', () => {
+  const personalityMarkers = {
+    akasha: /infinite archive/i,
+    thoth: /keeper of wisdom/i,
+    odin: /allfather/i,
+    omen: /beyond the veil/i,
+    sage: /quiet mind/i,
+  };
+
+  for (const identity of TEXT_IDENTITIES) {
+    const system = buildTextIdentitySystemPrompt(
+      identity.name,
+      'Existing identity restriction.',
+    );
+
+    assert.match(system, personalityMarkers[identity.name]);
+    assert.match(system, /Existing identity restriction\./);
+    assert.ok(system.includes(TEXT_RESPONSE_FORMATTING_POLICY));
+    assert.match(system, /\(1\., 2\., 3\.\)/);
+    assert.match(system, /emoji-numbered lists/i);
+    assert.match(system, /single asterisk bold/i);
+    assert.match(system, /requested quantity/i);
+  }
+
+  assert.equal(buildTextIdentitySystemPrompt('isis').includes('Formatting and completion'), false);
+});
+
 test('text identity signatures are exact and quoted for WhatsApp', () => {
   assert.equal(
     IDENTITY_SIGNATURES.akasha,
@@ -267,7 +296,14 @@ test('text identity commands pass the prompt and send image plus quoted signatur
 
     await loaded.get(identity.name).execute(ctx);
 
-    assert.deepEqual(calls, [{ prompt: 'Explain the archive' }]);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].prompt, 'Explain the archive');
+    assert.match(calls[0].system, new RegExp(identity.name, 'i'));
+    assert.ok(calls[0].system.includes(TEXT_RESPONSE_FORMATTING_POLICY));
+    assert.equal(
+      calls[0].system,
+      buildTextIdentitySystemPrompt(identity.name),
+    );
     assert.equal(replies.length, 0);
     assert.equal(contents.length, 1);
     assert.equal(contents[0].content.image.url, IDENTITY_ASSETS[identity.name]);

@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { NexusDatabase } from '../lib/database.js';
 import { QuizHistoryStore } from '../lib/games/quiz-history.js';
 
@@ -153,6 +156,88 @@ test('message deduplication and pruning behave predictably', (t) => {
   assert.equal(db.claimMessage('ABC', GROUP), false);
   assert.equal(db.claimMessage('DEF', GROUP), true);
   assert.equal(db.pruneProcessedMessages(0, Math.floor(Date.now() / 1000) + 10), 2);
+});
+
+test('individual silences support indefinite and temporary records per group', (t) => {
+  const db = freshDb(t);
+  const now = Math.floor(Date.now() / 1000);
+  const secondGroup = '120363000000000001@g.us';
+
+  const indefinite = db.individualSilences.set(GROUP, USER, {
+    moderatorJid: 'admin@s.whatsapp.net',
+  });
+  assert.equal(indefinite.expires_at, null);
+  assert.equal(indefinite.moderator_jid, 'admin@s.whatsapp.net');
+  assert.deepEqual(db.individualSilences.getActive(GROUP, [USER]), indefinite);
+
+  const temporary = db.individualSilences.set(secondGroup, USER, {
+    expiresAt: now + 60,
+    moderatorJid: 'other-admin@s.whatsapp.net',
+  });
+  assert.equal(temporary.expires_at, now + 60);
+  assert.equal(db.individualSilences.getActive(GROUP, [USER]).expires_at, null);
+  assert.equal(db.individualSilences.getActive(secondGroup, [USER], now + 59).expires_at, now + 60);
+  assert.equal(db.individualSilences.getActive(secondGroup, [USER], now + 60), null);
+});
+
+test('individual silence upserts and removal are scoped to one group and user', (t) => {
+  const db = freshDb(t);
+  const secondGroup = '120363000000000001@g.us';
+  const now = Math.floor(Date.now() / 1000);
+
+  db.individualSilences.set(GROUP, USER, {
+    moderatorJid: 'admin@s.whatsapp.net',
+  });
+  const updated = db.individualSilences.set(GROUP, USER, {
+    expiresAt: now + 120,
+    moderatorJid: 'second-admin@s.whatsapp.net',
+  });
+  db.individualSilences.set(secondGroup, USER, {
+    moderatorJid: 'admin@s.whatsapp.net',
+  });
+
+  assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM individual_silences').get().count, 2);
+  assert.equal(updated.expires_at, now + 120);
+  assert.equal(updated.moderator_jid, 'second-admin@s.whatsapp.net');
+  assert.equal(db.individualSilences.remove(GROUP, USER), 1);
+  assert.equal(db.individualSilences.getActive(GROUP, [USER]), null);
+  assert.ok(db.individualSilences.getActive(secondGroup, [USER]));
+  assert.equal(db.individualSilences.remove(GROUP, USER), 0);
+
+  db.individualSilences.set(GROUP, USER, {
+    expiresAt: now - 1,
+    moderatorJid: 'admin@s.whatsapp.net',
+  });
+  assert.equal(db.individualSilences.remove(GROUP, USER), 0);
+  assert.equal(
+    db.db.prepare(
+      'SELECT COUNT(*) AS count FROM individual_silences WHERE group_jid = ? AND user_jid = ?',
+    ).get(GROUP, USER).count,
+    0,
+  );
+});
+
+test('individual silences survive closing and reopening the database', (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-individual-silence-'));
+  const filePath = path.join(directory, 'nexus.sqlite');
+  let db = null;
+  t.after(() => {
+    db?.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  db = new NexusDatabase(filePath);
+  const now = Math.floor(Date.now() / 1000);
+  db.individualSilences.set(GROUP, USER, {
+    expiresAt: now + 300,
+    moderatorJid: 'admin@s.whatsapp.net',
+  });
+  db.close();
+
+  db = new NexusDatabase(filePath);
+  const persisted = db.individualSilences.getActive(GROUP, [USER]);
+  assert.equal(persisted.expires_at, now + 300);
+  assert.equal(persisted.moderator_jid, 'admin@s.whatsapp.net');
 });
 
 test('stats and audit records reflect the current database', (t) => {

@@ -154,10 +154,12 @@ Owners and operators bypass group security wards. Allies bypass wards but do not
 
 Use `!arise` for the live list and `!beg <command>` for usage, aliases, permissions, and cooldown. The menu is generated from the registry, so the advertised count is always the real count.
 
-Implemented categories and commands (61 total):
+Individual silence supports `!silence @user` for indefinite silence and `!silence @user 30s`, `30m`, or `2h` for temporary silence. Durations must be positive whole numbers and may not exceed 365 days. Reply to a participant's message to target them without a mention. Use `!unsilence @user` or reply with `!unsilence` to remove their silence. `!silence`/`!mute` without a target and `!release`/`!unmute` retain their group-wide behavior.
+
+Implemented categories and commands (62 total):
 
 - **General (13):** `arise`, `beg`, `pulse`, `manifest`, `eternity`, `sovereign`, `territory`, `dominion`, `footprint`, `soulscan`, `vessel`, `oracle`, `sigil`
-- **Domain control (16):** `cleave`, `silence`, `release`, `ascend`, `crush`, `dismantle`, `summon`, `shadowtag`, `condemn`, `pardon`, `domainlink`, `exile`, `liberate`, `lockdown`, `purge`, `edict`
+- **Domain control (17):** `cleave`, `silence`, `unsilence`, `release`, `ascend`, `crush`, `dismantle`, `summon`, `shadowtag`, `condemn`, `pardon`, `domainlink`, `exile`, `liberate`, `lockdown`, `purge`, `edict`
 - **Security (13):** `malevolent`, `profanity`, `overwhelm`, `vigil`, `judgment`, `welcome`, `departure`, `farewell`, `law`, `doctrine`, `inscribe`, `seal`, `unseal`
 - **Sovereign (5):** `regime`, `edictor`, `reawaken`, `alliance`, `absence`
 - **Economy (7):** `tribute`, `labor`, `excavate`, `treasury`, `transfer`, `hierarchy`, `wealth`

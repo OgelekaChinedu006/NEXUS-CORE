@@ -55,12 +55,17 @@ export class SageService {
     this.logger = logger;
   }
 
-  async chat({ prompt } = {}) {
+  async chat({ system = '', prompt } = {}) {
     if (typeof prompt !== 'string' || !prompt.trim()) {
       throw new CommandError('Sage requires a prompt.');
     }
 
-    const text = prompt.trim().slice(0, MAX_PROMPT_LENGTH);
+    const promptText = prompt.trim();
+    const systemText = String(system ?? '').trim();
+    const text = (systemText
+      ? `${systemText}\n\nUser request:\n${promptText}`
+      : promptText
+    ).slice(0, MAX_PROMPT_LENGTH);
 
     for (const endpoint of SAGE_ENDPOINTS) {
       try {

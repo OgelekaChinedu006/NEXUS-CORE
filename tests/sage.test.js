@@ -96,6 +96,23 @@ test('Sage sends the prompt on the first endpoint using the text field', async (
   assert.equal(calls[0].signal instanceof AbortSignal, true);
 });
 
+test('Sage accepts a text identity system instruction and combines it with the prompt', async (t) => {
+  const service = makeService();
+  const calls = recordRequests(t, () => successResponse('Formatted Sage answer'));
+
+  const result = await service.chat({
+    system: 'Stay calm and use ordinary numbered lists.',
+    prompt: 'Give five examples.',
+  });
+
+  assert.equal(result, 'Formatted Sage answer');
+  assert.equal(calls.length, 1);
+  assert.equal(
+    calls[0].body.text,
+    'Stay calm and use ordinary numbered lists.\n\nUser request:\nGive five examples.',
+  );
+});
+
 test('Sage uses each endpoint in order with the exact required field and no extra AskGPT5 parameters', async (t) => {
   const service = makeService();
   const calls = recordRequests(t, () => new Response('down', { status: 503 }));

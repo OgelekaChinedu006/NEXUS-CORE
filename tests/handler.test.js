@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHandler } from '../handler/handler.js';
+import silenceCommand from '../commands/domain/silence.js';
+import unsilenceCommand from '../commands/domain/unsilence.js';
 import { NexusDatabase } from '../lib/database.js';
 import { createLogger } from '../lib/logger.js';
 
@@ -1021,4 +1023,392 @@ test('linked owner can run owner-only commands in a group via fromMe', async (t)
   );
   assert.equal(seen, BOT);
   assert.match(socket.sent.at(-1).content.text, /mode:veil/);
+});
+
+test('individual silence deletes ordinary messages and commands before routing', async (t) => {
+  let executed = 0;
+  const command = makeCommand({
+    async execute() {
+      executed += 1;
+    },
+  });
+  const { db, socket, handler } = createHarness(t, { commands: [command] });
+  db.individualSilences.set(GROUP, MEMBER, { moderatorJid: ADMIN });
+
+  await handler.processMessage(socket, makeMessage({
+    id: 'SILENCED-TEXT',
+    chat: GROUP,
+    sender: MEMBER,
+    text: 'ordinary message',
+  }));
+  await handler.processMessage(socket, makeMessage({
+    id: 'SILENCED-COMMAND',
+    chat: GROUP,
+    sender: MEMBER,
+    text: '!echo hello',
+  }));
+
+  assert.equal(socket.sent.length, 2);
+  assert.equal(socket.sent[0].content.delete.id, 'SILENCED-TEXT');
+  assert.equal(socket.sent[1].content.delete.id, 'SILENCED-COMMAND');
+  assert.equal(executed, 0);
+  assert.equal(db.getUser(MEMBER), null);
+});
+
+test('individual silence is group-scoped and does not apply to private chats', async (t) => {
+  const { db, socket, handler } = createHarness(t);
+  db.individualSilences.set(GROUP, MEMBER, { moderatorJid: ADMIN });
+
+  await handler.processMessage(socket, makeMessage({
+    id: 'OTHER-GROUP',
+    chat: '120363000000000001@g.us',
+    sender: MEMBER,
+    text: 'other group',
+  }));
+  await handler.processMessage(socket, makeMessage({
+    id: 'PRIVATE-CHAT',
+    chat: MEMBER,
+    text: 'private message',
+  }));
+
+  assert.equal(socket.sent.length, 0);
+  assert.ok(db.getUser(MEMBER));
+});
+
+test('individual silence matches a phone sender to a stored LID', async (t) => {
+  const groupMeta = {
+    subject: 'Identity Domain',
+    participants: [
+      { id: '123@lid', phoneNumber: MEMBER },
+      { id: ADMIN, admin: 'superadmin' },
+      { id: BOT, admin: 'admin' },
+    ],
+  };
+  const { db, socket, handler } = createHarness(t, { groupMeta });
+  db.individualSilences.set(GROUP, '123@lid', { moderatorJid: ADMIN });
+
+  await handler.processMessage(socket, makeMessage({
+    id: 'LID-SILENCED',
+    chat: GROUP,
+    sender: MEMBER,
+    text: 'phone identity message',
+  }));
+
+  assert.equal(socket.sent.length, 1);
+  assert.equal(socket.sent[0].content.delete.id, 'LID-SILENCED');
+});
+
+test('expired individual silence does not delete messages', async (t) => {
+  const { db, socket, handler } = createHarness(t);
+  db.individualSilences.set(GROUP, MEMBER, {
+    expiresAt: Math.floor(Date.now() / 1000) - 1,
+    moderatorJid: ADMIN,
+  });
+
+  await handler.processMessage(socket, makeMessage({
+    id: 'EXPIRED-SILENCE',
+    chat: GROUP,
+    sender: MEMBER,
+    text: 'message after expiry',
+  }));
+
+  assert.equal(socket.sent.length, 0);
+  assert.ok(db.getUser(MEMBER));
+});
+
+test('replayed append messages predating individual silence are not deleted', async (t) => {
+  const { db, socket, handler } = createHarness(t);
+  db.individualSilences.set(GROUP, MEMBER, { moderatorJid: ADMIN });
+  const replay = makeMessage({
+    id: 'OLD-APPEND',
+    chat: GROUP,
+    sender: MEMBER,
+    text: 'message sent before silence',
+  });
+  replay.messageTimestamp = Math.floor(Date.now() / 1000) - 30;
+
+  await handler.handleUpsert(socket, { messages: [replay], type: 'append' });
+
+  assert.equal(socket.sent.length, 0);
+  assert.ok(db.getUser(MEMBER));
+});
+
+test('active silence applies to privileged senders before filter exemptions', async (t) => {
+  const { db, socket, handler } = createHarness(t);
+  db.individualSilences.set(GROUP, ADMIN, { moderatorJid: OWNER });
+
+  await handler.processMessage(socket, makeMessage({
+    id: 'ADMIN-SILENCED',
+    chat: GROUP,
+    sender: ADMIN,
+    text: '!echo hello',
+  }));
+
+  assert.equal(socket.sent.length, 1);
+  assert.equal(socket.sent[0].content.delete.id, 'ADMIN-SILENCED');
+});
+
+test('incoming group messages are indexed with original keys and sender aliases', async (t) => {
+  const groupMeta = {
+    subject: 'Identity Domain',
+    participants: [
+      { id: '123@lid', phoneNumber: MEMBER },
+      { id: ADMIN, admin: 'superadmin' },
+      { id: BOT, admin: 'admin' },
+    ],
+  };
+  const { db, socket, handler } = createHarness(t, { groupMeta });
+  const message = makeMessage({
+    id: 'INDEXED-MESSAGE',
+    chat: GROUP,
+    sender: MEMBER,
+    text: 'ordinary indexed message',
+  });
+  message.messageTimestamp = 1_700_000_000;
+  message.key.participantAlt = '123:4@lid';
+
+  await handler.processMessage(socket, message);
+
+  const rows = db.messageHistory.findForSweep({
+    groupJid: GROUP,
+    senderJids: ['123@lid', MEMBER],
+    startSeconds: 1_699_999_999,
+    endSeconds: 1_700_000_001,
+  });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].message_id, 'INDEXED-MESSAGE');
+  assert.equal(rows[0].remote_jid, GROUP);
+  assert.equal(rows[0].participant_jid, MEMBER);
+  assert.equal(rows[0].key_usable, 1);
+  assert.equal(rows[0].from_me, 0);
+  assert.deepEqual(JSON.parse(rows[0].sender_identities).sort(), ['123@lid', MEMBER].sort());
+  assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM message_history').get().count, 1);
+});
+
+test('private, broadcast, newsletter, bot and revoke messages are excluded from history', async (t) => {
+  const { db, socket, handler } = createHarness(t, { groupMeta: makeGroupMeta(true) });
+
+  await handler.processMessage(socket, makeMessage({
+    id: 'PRIVATE',
+    chat: MEMBER,
+    sender: MEMBER,
+  }));
+  await handler.processMessage(socket, makeMessage({
+    id: 'BROADCAST',
+    chat: '120363000000000000@broadcast',
+    sender: MEMBER,
+  }));
+  await handler.processMessage(socket, makeMessage({
+    id: 'NEWSLETTER',
+    chat: '120363000000000000@newsletter',
+    sender: MEMBER,
+  }));
+  await handler.processMessage(socket, makeMessage({
+    id: 'BOT-MESSAGE',
+    chat: GROUP,
+    sender: BOT,
+    fromMe: true,
+  }));
+  const revoke = makeMessage({
+    id: 'REVOKE-WRAPPER',
+    chat: GROUP,
+    sender: MEMBER,
+  });
+  revoke.message = {
+    ephemeralMessage: {
+      message: {
+        protocolMessage: {
+          type: 0,
+          key: { id: 'REVOKED-MESSAGE', remoteJid: GROUP, participant: MEMBER },
+        },
+      },
+    },
+  };
+  await handler.processMessage(socket, revoke);
+
+  assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM message_history').get().count, 0);
+});
+
+test('status broadcasts and duplicate upserts do not duplicate history records', async (t) => {
+  const { db, socket, handler } = createHarness(t, { groupMeta: makeGroupMeta(true) });
+
+  await handler.handleUpsert(socket, {
+    type: 'notify',
+    messages: [{
+      key: { id: 'STATUS-ID', remoteJid: 'status@broadcast', participant: MEMBER, fromMe: false },
+      message: { conversation: 'status text' },
+    }],
+  });
+
+  const message = makeMessage({
+    id: 'DUPLICATE-ID',
+    chat: GROUP,
+    sender: MEMBER,
+  });
+  message.messageTimestamp = 1_700_000_000;
+  await handler.handleUpsert(socket, { type: 'notify', messages: [message] });
+  await handler.handleUpsert(socket, { type: 'notify', messages: [message] });
+
+  assert.equal(db.db.prepare(
+    'SELECT COUNT(*) AS count FROM message_history WHERE message_id = ?',
+  ).get('DUPLICATE-ID').count, 1);
+  assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM message_history').get().count, 1);
+});
+
+test('replay policy remains unchanged and old append history is not newly indexed', async (t) => {
+  const { db, socket, handler } = createHarness(t, { groupMeta: makeGroupMeta(true) });
+  const replay = makeMessage({
+    id: 'OLD-APPEND',
+    chat: GROUP,
+    sender: MEMBER,
+  });
+  replay.messageTimestamp = 1_000;
+
+  await handler.handleUpsert(socket, { type: 'append', messages: [replay] });
+
+  assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM message_history').get().count, 0);
+});
+
+test('silence-removed messages are indexed before deletion', async (t) => {
+  const { db, socket, handler } = createHarness(t, { groupMeta: makeGroupMeta(true) });
+  db.individualSilences.set(GROUP, MEMBER, { moderatorJid: ADMIN });
+  const message = makeMessage({
+    id: 'SILENCE-HISTORY',
+    chat: GROUP,
+    sender: MEMBER,
+    text: 'removed but retained in history',
+  });
+  message.messageTimestamp = 1_700_000_000;
+
+  await handler.processMessage(socket, message);
+
+  assert.equal(db.db.prepare(
+    'SELECT COUNT(*) AS count FROM message_history WHERE message_id = ?',
+  ).get('SILENCE-HISTORY').count, 1);
+  assert.equal(socket.sent.length, 1);
+  assert.equal(socket.sent[0].content.delete.id, 'SILENCE-HISTORY');
+});
+
+test('history indexing failures log warnings and do not crash message processing', async (t) => {
+  let executed = 0;
+  const command = makeCommand({
+    async execute() {
+      executed += 1;
+    },
+  });
+  const warnings = [];
+  const { db, socket, handler } = createHarness(t, {
+    commands: [command],
+    groupMeta: makeGroupMeta(true),
+  });
+  handler.logger = { ...handler.logger, warn: (message) => warnings.push(message) };
+  db.messageHistory.index = () => {
+    throw new Error('history unavailable');
+  };
+  const message = makeMessage({
+    id: 'INDEX-FAILURE',
+    chat: GROUP,
+    sender: MEMBER,
+    text: '!echo hello',
+  });
+  message.messageTimestamp = 1_700_000_000;
+
+  await handler.processMessage(socket, message);
+
+  assert.equal(executed, 1);
+  assert.ok(warnings.some((message) => /history unavailable/.test(message)));
+});
+
+test('individual silence logs deletion failures and does not execute the command', async (t) => {
+  let executed = 0;
+  const warnings = [];
+  const command = makeCommand({
+    async execute() {
+      executed += 1;
+    },
+  });
+  const { db, socket, handler } = createHarness(t, { commands: [command] });
+  db.individualSilences.set(GROUP, MEMBER, { moderatorJid: ADMIN });
+  handler.logger = {
+    warn: (message) => warnings.push(message),
+  };
+  socket.sendMessage = async () => {
+    throw new Error('not authorized to delete');
+  };
+
+  await handler.processMessage(socket, makeMessage({
+    id: 'DELETE-FAILURE',
+    chat: GROUP,
+    sender: MEMBER,
+    text: '!echo hello',
+  }));
+
+  assert.equal(executed, 0);
+  assert.ok(warnings.some((message) => /not authorized to delete/.test(message)));
+});
+
+
+test('silence and unsilence commands resolve mention and reply targets through the handler', async (t) => {
+  const { db, socket, handler } = createHarness(t, {
+    commands: [silenceCommand, unsilenceCommand],
+    groupMeta: makeGroupMeta(true),
+  });
+  const mentioned = makeMessage({
+    id: 'SILENCE-MENTION',
+    chat: GROUP,
+    sender: ADMIN,
+    text: '',
+  });
+  mentioned.message = {
+    extendedTextMessage: {
+      text: '!silence @111 30s',
+      contextInfo: { mentionedJid: [MEMBER] },
+    },
+  };
+  await handler.processMessage(socket, mentioned);
+  const firstRecord = db.individualSilences.getActive(GROUP, [MEMBER]);
+  assert.ok(firstRecord);
+  assert.ok(firstRecord.expires_at);
+
+  const replied = makeMessage({
+    id: 'SILENCE-REPLY',
+    chat: GROUP,
+    sender: ADMIN,
+    text: '',
+  });
+  replied.message = {
+    extendedTextMessage: {
+      text: '!silence 2m',
+      contextInfo: {
+        participant: MEMBER,
+        stanzaId: 'QUOTED-MEMBER-MESSAGE',
+        remoteJid: GROUP,
+        quotedMessage: { conversation: 'earlier message' },
+      },
+    },
+  };
+  await handler.processMessage(socket, replied);
+  const updatedRecord = db.individualSilences.getActive(GROUP, [MEMBER]);
+  assert.ok(updatedRecord.expires_at - updatedRecord.created_at >= 2 * 60 - 1);
+  assert.ok(updatedRecord.expires_at - updatedRecord.created_at <= 2 * 60);
+
+  const unsilenceReply = makeMessage({
+    id: 'UNSILENCE-REPLY',
+    chat: GROUP,
+    sender: ADMIN,
+    text: '',
+  });
+  unsilenceReply.message = {
+    extendedTextMessage: {
+      text: '!unsilence',
+      contextInfo: {
+        participant: MEMBER,
+        stanzaId: 'QUOTED-MEMBER-MESSAGE',
+        remoteJid: GROUP,
+        quotedMessage: { conversation: 'earlier message' },
+      },
+    },
+  };
+  await handler.processMessage(socket, unsilenceReply);
+  assert.equal(db.individualSilences.getActive(GROUP, [MEMBER]), null);
 });

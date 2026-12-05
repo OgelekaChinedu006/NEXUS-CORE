@@ -81,6 +81,19 @@ function quotedAudio({ ptt = false, ...overrides } = {}, wrapper = 'viewOnceMess
   );
 }
 
+function quotedSticker({ isAnimated = false, ...overrides } = {}, wrapper = 'viewOnceMessage') {
+  return viewOnceWrap(
+    {
+      stickerMessage: {
+        mimetype: 'image/webp',
+        isAnimated,
+        ...overrides,
+      },
+    },
+    wrapper,
+  );
+}
+
 async function encryptMedia(buffer, type) {
   const mediaKey = randomBytes(32);
   const { iv, cipherKey, macKey } = await getMediaKeys(mediaKey, type);
@@ -226,11 +239,23 @@ test('buildQuotedWAMessage reconstructs the original quoted key without a synthe
   }
 });
 
-test('the Baileys downloader decrypts wrapped image, video, audio and voice media', async () => {
+test('the Baileys downloader decrypts wrapped image, video, audio, voice and sticker media', async () => {
   const cases = [
     { kind: 'image', type: 'image', media: quotedImage(), expected: Buffer.from('image bytes') },
     { kind: 'video', type: 'video', media: quotedVideo(), expected: Buffer.from('video bytes') },
     { kind: 'audio', type: 'audio', media: quotedAudio(), expected: Buffer.from('audio bytes') },
+    {
+      kind: 'static sticker',
+      type: 'sticker',
+      media: quotedSticker(),
+      expected: Buffer.from('static sticker bytes'),
+    },
+    {
+      kind: 'animated sticker',
+      type: 'sticker',
+      media: quotedSticker({ isAnimated: true }),
+      expected: Buffer.from('animated sticker bytes'),
+    },
     {
       kind: 'voice',
       type: 'audio',
@@ -650,15 +675,31 @@ test('inspectViewOnceMessage unwraps view-once wrappers, ephemeral nesting and f
   assert.equal(flagged.mimetype, 'image/png');
 });
 
+test('inspectViewOnceMessage recognizes wrapped stickers but not ordinary stickers', () => {
+  const staticSticker = inspectViewOnceMessage(quotedSticker());
+  assert.equal(staticSticker.ok, true);
+  assert.equal(staticSticker.kind, 'sticker');
+  assert.equal(staticSticker.downloadType, 'sticker');
+  assert.equal(staticSticker.mimetype, 'image/webp');
+  assert.equal(staticSticker.isAnimated, false);
+
+  const animatedSticker = inspectViewOnceMessage(quotedSticker({ isAnimated: true }));
+  assert.equal(animatedSticker.ok, true);
+  assert.equal(animatedSticker.kind, 'sticker');
+  assert.equal(animatedSticker.downloadType, 'sticker');
+  assert.equal(animatedSticker.isAnimated, true);
+
+  assert.equal(
+    inspectViewOnceMessage({ stickerMessage: { mimetype: 'image/webp', isAnimated: true } }).ok,
+    false,
+  );
+});
+
 test('inspectViewOnceMessage rejects missing, plain and unsupported messages', () => {
   assert.equal(inspectViewOnceMessage(null).ok, false);
   assert.equal(inspectViewOnceMessage({ conversation: 'nope' }).reason, UNSUPPORTED);
   assert.equal(
     inspectViewOnceMessage({ imageMessage: { mimetype: 'image/jpeg' } }).reason,
-    UNSUPPORTED,
-  );
-  assert.equal(
-    inspectViewOnceMessage(viewOnceWrap({ stickerMessage: { mimetype: 'image/webp' } })).reason,
     UNSUPPORTED,
   );
   assert.equal(
@@ -926,6 +967,26 @@ test('owner destination and send payload helpers stay strict', () => {
     caption: 'kept',
   });
   assert.deepEqual(payload, { image: IMAGE, mimetype: 'image/jpeg', caption: 'kept' });
+
+  assert.deepEqual(
+    toSendContent({
+      kind: 'sticker',
+      buffer: IMAGE,
+      mimetype: 'image/webp',
+      isAnimated: false,
+      caption: 'not supported by sticker messages',
+    }),
+    { sticker: IMAGE, mimetype: 'image/webp', isAnimated: false },
+  );
+  assert.deepEqual(
+    toSendContent({
+      kind: 'sticker',
+      buffer: VIDEO,
+      mimetype: 'image/webp',
+      isAnimated: true,
+    }),
+    { sticker: VIDEO, mimetype: 'image/webp', isAnimated: true },
+  );
 
   const caption = ownerRevealCaption(
     { chatJid: GROUP, isGroup: true, groupMeta: { subject: 'Test Domain' }, quoted: { participant: SENDER } },

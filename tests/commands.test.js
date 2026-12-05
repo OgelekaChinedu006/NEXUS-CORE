@@ -12,10 +12,10 @@ const logger = createLogger({ level: 'silent' });
 const PRIORITY_COMMANDS = [
   'arise', 'beg', 'pulse', 'manifest', 'eternity', 'sovereign', 'territory', 'dominion',
   'footprint', 'soulscan', 'vessel', 'oracle', 'sigil',
-  'cleave', 'silence', 'release', 'ascend', 'crush', 'dismantle', 'summon', 'shadowtag', 'converge',
+  'cleave', 'silence', 'unsilence', 'release', 'ascend', 'crush', 'dismantle', 'summon', 'shadowtag', 'converge',
   'condemn', 'pardon', 'domainlink',
   'malevolent', 'profanity', 'overwhelm', 'vigil', 'judgment', 'welcome', 'departure',
-  'linkrune', 'mentionrune', 'spamrune', 'botrune', 'callrune',
+  'linkrune', 'mentionrune', 'spamrune', 'botrune', 'callrune', 'mediarune',
   'farewell', 'law', 'doctrine',
   'regime', 'edictor', 'bind', 'unbind', 'mode', 'reawaken', 'alliance', 'absence',
 ];
@@ -105,7 +105,9 @@ test('every roadmap priority command is implemented and loadable', async () => {
 
 test('atlas-rune commands load exactly once from commands/atlas-rune', async () => {
   const loaded = await registry();
-  const runeNames = ['linkrune', 'mentionrune', 'spamrune', 'botrune', 'callrune', 'groupstatusrune'];
+  const runeNames = [
+    'linkrune', 'mentionrune', 'spamrune', 'botrune', 'callrune', 'groupstatusrune', 'mediarune',
+  ];
   const categories = loaded.categories();
   const atlas = categories.find((category) => category.id === 'atlas-rune');
   assert.ok(atlas);
@@ -119,6 +121,8 @@ test('atlas-rune commands load exactly once from commands/atlas-rune', async () 
     assert.doesNotMatch(command.source, /commands[\\/]security[\\/]/);
     assert.doesNotMatch(command.source, /commands[\\/]sovereign[\\/]/);
   }
+  assert.equal(loaded.get('anti-media'), loaded.get('mediarune'));
+  assert.deepEqual(loaded.get('mediarune').aliases, ['anti-media']);
   assert.equal(loaded.get('malevolent').category, 'security');
   assert.equal(loaded.get('overwhelm').category, 'security');
   assert.equal(loaded.get('lockdown').category, 'domain');
@@ -613,4 +617,185 @@ test('command failures are exposed as typed CommandErrors', async (t) => {
   ctx.targetJid = 'member@s.whatsapp.net';
   ctx.groupMeta = { participants: [] };
   await assert.rejects(() => loaded.get('alliance').execute(ctx), CommandError);
+});
+
+test('individual silence supports mentions, replies, indefinite mode and every duration unit', async (t) => {
+  const db = new NexusDatabase(':memory:');
+  t.after(() => db.close());
+  const loaded = await registry();
+  const command = loaded.get('silence');
+  const target = 'member@s.whatsapp.net';
+  const cases = [
+    { duration: '30s', seconds: 30 },
+    { duration: '30m', seconds: 30 * 60 },
+    { duration: '2h', seconds: 2 * 60 * 60 },
+  ];
+
+  for (const { duration, seconds } of cases) {
+    const { ctx } = context({
+      db,
+      targetJid: target,
+      targetJids: [target],
+      mentions: [target],
+      args: ['@member', duration],
+    });
+    await command.execute(ctx);
+    const record = db.individualSilences.getActive(ctx.chatJid, [target]);
+    const storedDuration = record.expires_at - record.created_at;
+    assert.ok(storedDuration === seconds || storedDuration === seconds - 1);
+    assert.equal(record.moderator_jid, ctx.senderJid);
+  }
+
+  const replyTarget = context({
+    db,
+    targetJid: target,
+    targetJids: [target],
+    args: ['2h'],
+    quoted: { participant: target },
+  });
+  await command.execute(replyTarget.ctx);
+  assert.ok(db.individualSilences.getActive(replyTarget.ctx.chatJid, [target]).expires_at);
+
+  const indefinite = context({
+    db,
+    targetJid: target,
+    targetJids: [target],
+    mentions: [target],
+    args: ['@member'],
+  });
+  await command.execute(indefinite.ctx);
+  assert.equal(db.individualSilences.getActive(indefinite.ctx.chatJid, [target]).expires_at, null);
+});
+
+test('individual silence rejects invalid durations and missing targets without muting the group', async (t) => {
+  const db = new NexusDatabase(':memory:');
+  t.after(() => db.close());
+  const loaded = await registry();
+  const command = loaded.get('silence');
+  const target = 'member@s.whatsapp.net';
+  let groupUpdates = 0;
+  const invalidDurations = ['0s', '-1m', '1d', '1.5h', '999999999999999999999999h'];
+
+  for (const duration of invalidDurations) {
+    const { ctx } = context({
+      db,
+      targetJid: target,
+      targetJids: [target],
+      mentions: [target],
+      args: ['@member', duration],
+    });
+    ctx.sock = { groupSettingUpdate: async () => { groupUpdates += 1; } };
+    await assert.rejects(() => command.execute(ctx), CommandError);
+  }
+
+  const missingTarget = context({ db, args: ['30m'], argsText: '30m' });
+  missingTarget.ctx.sock = { groupSettingUpdate: async () => { groupUpdates += 1; } };
+  await assert.rejects(() => command.execute(missingTarget.ctx), /Mention a group participant/);
+
+  assert.equal(groupUpdates, 0);
+  assert.equal(db.individualSilences.getActive(missingTarget.ctx.chatJid, [target]), null);
+});
+
+test('group-wide silence and release aliases keep their existing behavior', async (t) => {
+  const db = new NexusDatabase(':memory:');
+  t.after(() => db.close());
+  const loaded = await registry();
+  const silence = loaded.get('silence');
+  const release = loaded.get('release');
+  assert.equal(loaded.get('mute'), silence);
+  assert.equal(loaded.get('unmute'), release);
+  assert.deepEqual(silence.permissions, ['admin', 'botAdmin']);
+  assert.deepEqual(release.permissions, ['admin', 'botAdmin']);
+
+  const settings = [];
+  const { ctx } = context({
+    db,
+    sock: {
+      groupSettingUpdate: async (_groupJid, setting) => settings.push(setting),
+    },
+  });
+  await loaded.get('mute').execute(ctx);
+  await loaded.get('unmute').execute(ctx);
+  assert.deepEqual(settings, ['announcement', 'not_announcement']);
+  assert.equal(db.individualSilences.getActive(ctx.chatJid, ['member@s.whatsapp.net']), null);
+});
+
+test('unsilence removes only the target in this group and reports inactive targets', async (t) => {
+  const db = new NexusDatabase(':memory:');
+  t.after(() => db.close());
+  const command = (await registry()).get('unsilence');
+  const target = 'member@s.whatsapp.net';
+  const { ctx, replies } = context({
+    db,
+    targetJid: target,
+    targetJids: [target],
+    mentions: [target],
+    args: ['@member'],
+  });
+  db.individualSilences.set(ctx.chatJid, target, { moderatorJid: ctx.senderJid });
+  db.individualSilences.set('120363000000000001@g.us', target, {
+    moderatorJid: ctx.senderJid,
+  });
+
+  await command.execute(ctx);
+  assert.equal(db.individualSilences.getActive(ctx.chatJid, [target]), null);
+  assert.ok(db.individualSilences.getActive('120363000000000001@g.us', [target]));
+  assert.match(replies[0].text, /UNSILENCED/);
+
+  await command.execute(ctx);
+  assert.match(replies[1].text, /not currently individually silenced/);
+
+  const replyTarget = context({
+    db,
+    targetJid: target,
+    targetJids: [target],
+    quoted: { participant: target },
+  });
+  await command.execute(replyTarget.ctx);
+
+  const missing = context({ db });
+  await assert.rejects(() => command.execute(missing.ctx), /Mention the target, reply/);
+});
+
+test('individual silence commands require a current participant and keep target protections', async () => {
+  const loaded = await registry();
+  const silence = loaded.get('silence');
+  const { ctx } = context({
+    targetJid: 'outsider@s.whatsapp.net',
+    targetJids: ['outsider@s.whatsapp.net'],
+    args: ['outsider@s.whatsapp.net'],
+  });
+  await assert.rejects(() => silence.execute(ctx), /not a current participant/);
+
+  const self = context({
+    targetJid: 'admin@s.whatsapp.net',
+    targetJids: ['admin@s.whatsapp.net'],
+    args: ['admin@s.whatsapp.net'],
+  });
+  await assert.rejects(() => silence.execute(self.ctx), /cannot turn the curse on yourself/);
+});
+
+test('unsilence reports an expired record as inactive', async (t) => {
+  const db = new NexusDatabase(':memory:');
+  t.after(() => db.close());
+  const command = (await registry()).get('unsilence');
+  const target = 'member@s.whatsapp.net';
+  const { ctx, replies } = context({
+    db,
+    targetJid: target,
+    targetJids: [target],
+    mentions: [target],
+    args: ['@member'],
+  });
+  db.individualSilences.set(ctx.chatJid, target, {
+    expiresAt: Math.floor(Date.now() / 1000) - 1,
+    moderatorJid: ctx.senderJid,
+  });
+
+  await command.execute(ctx);
+
+  assert.match(replies[0].text, /not currently individually silenced/);
+  assert.equal(db.db.prepare(
+    'SELECT COUNT(*) AS count FROM individual_silences WHERE group_jid = ? AND user_jid = ?',
+  ).get(ctx.chatJid, target).count, 0);
 });

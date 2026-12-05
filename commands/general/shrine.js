@@ -99,7 +99,7 @@ function buildCaption(params) {
   const shortCategorySections = categories.flatMap((category, index) => [
     index < 2
       ? `┣━━〔 ✦ ${category.label.toUpperCase()} 〕`
-      : `┣ ${category.label.toUpperCase()}`,
+      : category.id.toUpperCase(),
     ...category.commands.map((command) => `${prefix}${command.name}`),
   ]);
   const compactListed = [...shortHeader, ...shortCategorySections].join('\n');

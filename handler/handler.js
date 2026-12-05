@@ -31,6 +31,7 @@ import {
   canDeleteIncomingContent,
   detectGroupMention,
   detectLink,
+  detectMediaRuneCategory,
   enforceRuneViolation,
   extractGroupStatusPublication,
   handleCallRune,
@@ -178,10 +179,23 @@ export function isRecentMessage(msg, { now = Date.now(), maxAgeMs = RECENT_MESSA
   return now - ts <= maxAgeMs;
 }
 
+function messageTimestampSeconds(msg) {
+  const value = Number(msg?.messageTimestamp);
+  if (!Number.isFinite(value)) return null;
+  return Math.floor(value > 1e12 ? value / 1000 : value);
+}
+
 function isMessageEditProtocol(protocol) {
   if (!protocol) return false;
   const type = protocol.type;
   return type === 'MESSAGE_EDIT' || type === 14;
+}
+
+export function isProtocolRevokeMessage(message) {
+  const unwrapped = unwrapMessage(message);
+  const protocol = unwrapped?.protocolMessage;
+  if (!protocol) return false;
+  return protocol.type === 0 || protocol.type === 'REVOKE';
 }
 
 export function resolveIncomingContent(message) {
@@ -234,6 +248,7 @@ class MessageHandler {
     this.metadataCache = new Map();
     this.rateBuckets = new Map();
     this.cooldowns = new Map();
+    this.sweepConfirmations = new Map();
     this.spamTracker = createSpamTracker();
     this.noticeBuckets = new Map();
     this.statusCache = createStatusCache();
@@ -312,6 +327,7 @@ class MessageHandler {
   shutdown() {
     this.games.shutdown();
     this.detach();
+    this.sweepConfirmations.clear();
     clearInterval(this.pruneTimer);
   }
 
@@ -388,7 +404,7 @@ class MessageHandler {
           continue;
         }
         if (type !== 'notify' && !(type === 'append' && isRecentMessage(message))) continue;
-        await this.processMessage(socket, message);
+        await this.processMessage(socket, message, { upsertType: type });
       } catch (error) {
         this.logger.error(`Message processing failure: ${error.message}`);
       }
@@ -407,7 +423,10 @@ class MessageHandler {
     const setting = resolveRuneSetting(this.db, groupJid, 'groupstatus');
     if (!setting.enabled) return;
 
-    const groupMeta = await this.getGroupMetadata(socket, groupJid, { force: true });
+    const groupMeta = await this.getGroupMetadata(socket, groupJid, {
+      force: true,
+      allowStaleOnError: false,
+    });
     if (!groupMeta || !Array.isArray(groupMeta.participants)) {
       this.logger.warn(`Group Status ignored because metadata for ${groupJid} is unavailable.`);
       return;
@@ -555,7 +574,7 @@ class MessageHandler {
     });
   }
 
-  async processMessage(socket, msg) {
+  async processMessage(socket, msg, { upsertType = 'notify' } = {}) {
     const key = msg?.key;
     if (!key?.remoteJid) return;
 
@@ -586,18 +605,73 @@ class MessageHandler {
     if (!senderJid) return;
     if (!fromLinkedOwner && botJid && senderJid === botJid) return;
 
-    this.horus.observeUpsert(socket, msg, {
-      chatJid,
-      senderJid,
-      fromMe: Boolean(key.fromMe),
-    });
-
     let groupMeta = null;
     if (isGroup) {
       groupMeta = await this.getGroupMetadata(socket, chatJid);
     }
 
     const senderIds = identityJids(groupMeta, senderJid);
+    if (isGroup
+      && !isProtocolRevokeMessage(msg.message)
+      && typeof key.id === 'string'
+      && key.id.trim()
+      && messageTimestampSeconds(msg) !== null) {
+      try {
+        this.db.messageHistory?.index({
+          groupJid: chatJid,
+          senderJid,
+          senderAliases: senderIds,
+          key: {
+            id: key.id,
+            remoteJid: key.remoteJid,
+            participant: key.participant
+              || key.participantAlt
+              || key.participantPn
+              || key.senderPn,
+            participantAlt: key.participantAlt,
+            participantPn: key.participantPn,
+            senderPn: key.senderPn,
+            fromMe: Boolean(key.fromMe),
+          },
+          messageTimestamp: msg.messageTimestamp,
+        });
+      } catch (error) {
+        this.logger.warn(
+          `Message history indexing failed for ${key.id} in ${chatJid}: ${error.message}`,
+        );
+      }
+    }
+
+    if (isGroup) {
+      const silence = this.db.individualSilences.getActive(chatJid, senderIds);
+      const messageAt = messageTimestampSeconds(msg);
+      const replayedBeforeSilence = Boolean(silence)
+        && upsertType === 'append'
+        && messageAt !== null
+        && messageAt < silence.created_at;
+      if (silence && !replayedBeforeSilence) {
+        if (!canDeleteIncomingContent(msg)) {
+          this.logger.warn(
+            `Individual silence could not delete message ${key.id} from ${senderJid} in ${chatJid}: content is not deletable.`,
+          );
+          return;
+        }
+        const deletion = await deleteRuneMessage(socket, chatJid, msg, this.logger);
+        if (!deletion.ok) {
+          this.logger.warn(
+            `Individual silence enforcement failed for message ${key.id} from ${senderJid} in ${chatJid}: ${deletion.reason || 'unknown deletion failure'}.`,
+          );
+        }
+        return;
+      }
+    }
+
+    this.horus.observeUpsert(socket, msg, {
+      chatJid,
+      senderJid,
+      fromMe: Boolean(key.fromMe),
+    });
+
     const isOwner = Boolean(ownerJid && (senderJid === ownerJid || senderIds.includes(ownerJid)));
     const isSudo = senderIds.some((id) => this.db.isOperator(id));
 
@@ -843,6 +917,7 @@ class MessageHandler {
       isAdmin,
       isBotAdmin: isBotAdmin(groupMeta, botJid),
       statusCache: this.statusCache,
+      sweepConfirmations: this.sweepConfirmations,
       quoted: contextInfo
         ? {
             ...(quotedKey ? { key: quotedKey } : {}),
@@ -922,7 +997,7 @@ class MessageHandler {
     }
   }
 
-  async getGroupMetadata(socket, groupJid, { force = false } = {}) {
+  async getGroupMetadata(socket, groupJid, { force = false, allowStaleOnError = true } = {}) {
     const now = Date.now();
     const cached = this.metadataCache.get(groupJid);
     if (!force && cached && cached.expiresAt > now) return cached.meta;
@@ -935,7 +1010,7 @@ class MessageHandler {
       return meta;
     } catch (error) {
       this.logger.debug(`Group metadata unavailable: ${error.message}`);
-      return cached?.meta || null;
+      return allowStaleOnError ? cached?.meta || null : null;
     }
   }
 
@@ -1039,6 +1114,32 @@ class MessageHandler {
         botJid,
         setting: linkSetting,
       });
+    }
+
+    const mediaCategory = detectMediaRuneCategory(unwrapped);
+    if (mediaCategory) {
+      const mediaSetting = resolveRuneSetting(this.db, chatJid, mediaCategory);
+      const exempt = isExemptFromRunes({
+        senderJid,
+        botJid,
+        ownerJid: this.config.ownerJid,
+        groupMeta,
+        groupJid: chatJid,
+        db: this.db,
+      });
+      if (mediaSetting.enabled && !exempt) {
+        const eventId = `media:${chatJid}:${msg.key?.id || ''}`;
+        if (msg.key?.id && !this.db.runes.claimEvent(eventId, mediaCategory)) return true;
+        return this.enforceGroupRune({
+          socket,
+          msg: moderationTargetMessage(msg),
+          chatJid,
+          senderJid,
+          groupMeta,
+          botJid,
+          setting: mediaSetting,
+        });
+      }
     }
 
     if (isCommand) return false;

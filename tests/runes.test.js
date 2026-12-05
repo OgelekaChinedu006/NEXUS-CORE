@@ -5,12 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { proto } from '@whiskeysockets/baileys';
-import { createHandler } from '../handler/handler.js';
+import { createHandler, parseCommand } from '../handler/handler.js';
 import { NexusDatabase } from '../lib/database.js';
 import { createLogger } from '../lib/logger.js';
 import { CommandError } from '../lib/helpers.js';
 import {
   GLOBAL_RUNE_SCOPE,
+  MEDIA_RUNE_CATEGORIES,
   RuneStore,
   describeRuneSetting,
   resolveRuneSetting,
@@ -27,12 +28,14 @@ import {
   detectGroupMention,
   detectInvite,
   detectLink,
+  detectMediaRuneCategory,
   enforceRuneViolation,
   extractGroupStatusPublication,
   handleCallRune,
   isExemptFromRunes,
   isStatusMentionOfTarget,
   mediaFingerprint,
+  MERCY_WARNING_COOLDOWN_MS,
   normalizeSpamText,
   revokeGroupStatus,
   STATUS_DELETION_UNSUPPORTED,
@@ -103,7 +106,13 @@ function makeGroupMeta({ botAdmin = true, extra = [] } = {}) {
   };
 }
 
-function makeSocket(groupMeta = makeGroupMeta(), { failDelete = false, failKick = false, failReject = false, failBlock = false } = {}) {
+function makeSocket(groupMeta = makeGroupMeta(), {
+  failDelete = false,
+  failNotice = false,
+  failKick = false,
+  failReject = false,
+  failBlock = false,
+} = {}) {
   const sent = [];
   const settings = [];
   const memberAdd = [];
@@ -121,6 +130,7 @@ function makeSocket(groupMeta = makeGroupMeta(), { failDelete = false, failKick 
     ev: { on() {}, off() {}, removeAllListeners() {} },
     async sendMessage(jid, content, options = {}) {
       if (content?.delete && failDelete) throw new Error('delete refused');
+      if (content?.text && failNotice) throw new Error('notice refused');
       sent.push({ jid, content, options });
       return { key: { id: `sent-${sent.length}` } };
     },
@@ -419,8 +429,10 @@ test('failed grace punishment retains the count and reports the failure', async 
   assert.ok(sock.sent.some((entry) => /FAILED/.test(entry.content.text || '')));
 });
 
-test('mercy warns once per user/rune/scope and does not increment grace counts', async (t) => {
+test('mercy warning cooldown suppresses repeat warnings but moderates every violation', async (t) => {
   const db = freshDb(t);
+  let now = 1000;
+  db.runes.now = () => now;
   const sock = makeSocket();
   const first = await enforceRuneViolation({
     db,
@@ -433,9 +445,12 @@ test('mercy warns once per user/rune/scope and does not increment grace counts',
     mode: 'mercy',
     groupMeta: makeGroupMeta(),
     botJid: BOT,
-    deleteOffending: false,
+    msg: makeMessage({ id: 'MERCY1' }),
   });
   assert.equal(first.warned, true);
+  assert.equal(first.punished, false);
+
+  now += MERCY_WARNING_COOLDOWN_MS / 1000 - 1;
   const second = await enforceRuneViolation({
     db,
     sock,
@@ -447,16 +462,43 @@ test('mercy warns once per user/rune/scope and does not increment grace counts',
     mode: 'mercy',
     groupMeta: makeGroupMeta(),
     botJid: BOT,
-    deleteOffending: false,
+    msg: makeMessage({ id: 'MERCY2' }),
   });
   assert.equal(second.alreadyWarned, true);
   assert.equal(second.warned, false);
+  assert.equal(second.punished, false);
+  assert.equal(sock.sent.filter((entry) => entry.content.delete).length, 2);
+  assert.equal(sock.sent.filter((entry) => entry.content.text).length, 1);
   assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'link'), 0);
-  const otherRune = await enforceRuneViolation({
+
+  now += 1;
+  const afterCooldown = await enforceRuneViolation({
     db,
     sock,
     logger,
-    rune: 'spam',
+    rune: 'link',
+    scope: GROUP,
+    chatJid: GROUP,
+    userJid: MEMBER,
+    mode: 'mercy',
+    groupMeta: makeGroupMeta(),
+    botJid: BOT,
+    msg: makeMessage({ id: 'MERCY3' }),
+  });
+  assert.equal(afterCooldown.warned, true);
+  assert.equal(afterCooldown.punished, false);
+  assert.equal(sock.sent.filter((entry) => entry.content.delete).length, 3);
+  assert.equal(sock.sent.filter((entry) => entry.content.text).length, 2);
+});
+
+test('Rune notices include the matching offender mention in text and metadata', async (t) => {
+  const db = freshDb(t);
+  const sock = makeSocket();
+  const mercy = await enforceRuneViolation({
+    db,
+    sock,
+    logger,
+    rune: 'link',
     scope: GROUP,
     chatJid: GROUP,
     userJid: MEMBER,
@@ -464,8 +506,173 @@ test('mercy warns once per user/rune/scope and does not increment grace counts',
     groupMeta: makeGroupMeta(),
     botJid: BOT,
     deleteOffending: false,
+    extraLines: ['Already tagged @111'],
   });
-  assert.equal(otherRune.warned, true);
+  assert.equal(mercy.warned, true);
+
+  const mercyNotice = sock.sent.find((entry) => entry.content.text?.includes('a single warning'));
+  assert.ok(mercyNotice.content.text.includes('@111'));
+  assert.equal(mercyNotice.content.text.match(/@111/g)?.length, 1);
+  assert.deepEqual(mercyNotice.content.mentions, [MEMBER]);
+});
+
+test('Grace and successful Exile notices visibly mention their offender', async (t) => {
+  const db = freshDb(t);
+  const sock = makeSocket();
+  for (let count = 0; count < 3; count += 1) {
+    await enforceRuneViolation({
+      db,
+      sock,
+      logger,
+      rune: 'link',
+      scope: GROUP,
+      chatJid: GROUP,
+      userJid: MEMBER,
+      mode: 'grace',
+      groupMeta: makeGroupMeta(),
+      botJid: BOT,
+      deleteOffending: false,
+    });
+  }
+  const graceNotice = sock.sent.find((entry) => entry.content.text?.includes('MARKS:'));
+  assert.ok(graceNotice.content.text.includes('@111'));
+  assert.deepEqual(graceNotice.content.mentions, [MEMBER]);
+
+  const exileSock = makeSocket();
+  await enforceRuneViolation({
+    db,
+    sock: exileSock,
+    logger,
+    rune: 'link',
+    scope: GROUP,
+    chatJid: GROUP,
+    userJid: MEMBER,
+    mode: 'exile',
+    groupMeta: makeGroupMeta(),
+    botJid: BOT,
+    deleteOffending: false,
+  });
+  const exileNotice = exileSock.sent.find((entry) => entry.content.text?.includes('VERDICT:'));
+  assert.ok(exileNotice.content.text.includes('@111'));
+  assert.deepEqual(exileNotice.content.mentions, [MEMBER]);
+});
+
+test('Rune failure notices visibly mention the offender', async (t) => {
+  const db = freshDb(t);
+  const sock = makeSocket(makeGroupMeta(), { failKick: true });
+  const result = await enforceRuneViolation({
+    db,
+    sock,
+    logger,
+    rune: 'link',
+    scope: GROUP,
+    chatJid: GROUP,
+    userJid: MEMBER,
+    mode: 'exile',
+    groupMeta: makeGroupMeta(),
+    botJid: BOT,
+    deleteOffending: false,
+  });
+  assert.equal(result.punished, false);
+
+  const failureNotice = sock.sent.find((entry) => entry.content.text?.includes('RUNE FAILED'));
+  assert.ok(failureNotice.content.text.includes('@111'));
+  assert.deepEqual(failureNotice.content.mentions, [MEMBER]);
+});
+
+test('LID Rune notices mention the supplied LID without inventing a phone identity', async (t) => {
+  const db = freshDb(t);
+  const sock = makeSocket();
+  const lidJid = '777@lid';
+  await enforceRuneViolation({
+    db,
+    sock,
+    logger,
+    rune: 'link',
+    scope: GROUP,
+    chatJid: GROUP,
+    userJid: lidJid,
+    mode: 'mercy',
+    groupMeta: makeGroupMeta(),
+    botJid: BOT,
+    deleteOffending: false,
+  });
+
+  const notice = sock.sent.find((entry) => entry.content.text?.includes('a single warning'));
+  assert.ok(notice.content.text.includes('@777'));
+  assert.ok(!notice.content.text.includes('@111'));
+  assert.deepEqual(notice.content.mentions, [lidJid]);
+});
+
+test('mercy cooldown is independent for each Rune and group', async (t) => {
+  const db = freshDb(t);
+  const sock = makeSocket();
+  const enforce = (rune, scope) => enforceRuneViolation({
+    db,
+    sock,
+    logger,
+    rune,
+    scope,
+    chatJid: scope,
+    userJid: MEMBER,
+    mode: 'mercy',
+    groupMeta: makeGroupMeta(),
+    botJid: BOT,
+    deleteOffending: false,
+  });
+
+  assert.equal((await enforce('link', GROUP)).warned, true);
+  assert.equal((await enforce('link', GROUP)).warned, false);
+  assert.equal((await enforce('spam', GROUP)).warned, true);
+  assert.equal((await enforce('link', OTHER_GROUP)).warned, true);
+});
+
+test('failed Mercy warning delivery does not start the cooldown', async (t) => {
+  const db = freshDb(t);
+  const options = {
+    db,
+    logger,
+    rune: 'link',
+    scope: GROUP,
+    chatJid: GROUP,
+    userJid: MEMBER,
+    mode: 'mercy',
+    groupMeta: makeGroupMeta(),
+    botJid: BOT,
+    deleteOffending: false,
+  };
+  const failed = await enforceRuneViolation({
+    ...options,
+    sock: makeSocket(makeGroupMeta(), { failNotice: true }),
+  });
+  assert.equal(failed.warned, false);
+  assert.ok(failed.failures.some((entry) => /Warning failed: notice refused/.test(entry)));
+
+  const retry = await enforceRuneViolation({ ...options, sock: makeSocket() });
+  assert.equal(retry.warned, true);
+});
+
+test('Mercy cooldown reset allows a fresh warning', async (t) => {
+  const db = freshDb(t);
+  const options = {
+    db,
+    sock: makeSocket(),
+    logger,
+    rune: 'link',
+    scope: GROUP,
+    chatJid: GROUP,
+    userJid: MEMBER,
+    mode: 'mercy',
+    groupMeta: makeGroupMeta(),
+    botJid: BOT,
+    deleteOffending: false,
+  };
+  assert.equal((await enforceRuneViolation(options)).warned, true);
+
+  const reset = runeCtx(db, { args: ['reset'], targetJid: MEMBER });
+  await executeRuneCommand(reset.ctx, 'link');
+
+  assert.equal((await enforceRuneViolation(options)).warned, true);
 });
 
 test('mercy warns without accumulating grace counts and exile punishes without warning', async (t) => {
@@ -1325,10 +1532,41 @@ test('admins and allies still bypass rune filters', async (t) => {
   const { db, socket, handler } = createHarness(t);
   db.ensureGroup(GROUP, 'Test Domain');
   db.runes.setSetting(GROUP, 'link', { enabled: true, mode: 'exile' });
+  db.runes.setSetting(GROUP, 'image', { enabled: true, mode: 'exile' });
   db.addAlly(GROUP, MEMBER, ADMIN);
   await handler.processMessage(socket, makeMessage({ id: 'L2', text: 'https://example.com' }));
+  await handler.processMessage(socket, makeMessage({ id: 'IMG-ALLY', message: { imageMessage: {} } }));
   assert.equal(socket.sent.length, 0);
   assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'link'), 0);
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'image'), 0);
+
+  const creator = createHarness(t);
+  creator.db.ensureGroup(GROUP, 'Test Domain');
+  creator.meta.owner = MEMBER;
+  creator.db.runes.setSetting(GROUP, 'image', { enabled: true, mode: 'exile' });
+  await creator.handler.processMessage(
+    creator.socket,
+    makeMessage({ id: 'IMG-CREATOR', message: { imageMessage: {} } }),
+  );
+  assert.equal(creator.db.runes.getViolationCount(GROUP, MEMBER, 'image'), 0);
+  assert.ok(!creator.socket.sent.some((entry) => entry.content.delete?.id === 'IMG-CREATOR'));
+
+  const protectedUsers = createHarness(t);
+  protectedUsers.db.ensureGroup(GROUP, 'Test Domain');
+  protectedUsers.db.runes.setSetting(GROUP, 'image', { enabled: true, mode: 'exile' });
+  protectedUsers.db.addOperator(SUDO, OWNER);
+  protectedUsers.db.addAlly(GROUP, ALLY, ADMIN);
+  for (const sender of [OWNER, ADMIN, SUDO, ALLY, BOT]) {
+    await protectedUsers.handler.processMessage(
+      protectedUsers.socket,
+      makeMessage({ id: `IMG-PROTECTED-${sender}`, sender, message: { imageMessage: {} } }),
+    );
+  }
+  for (const sender of [OWNER, ADMIN, SUDO, ALLY, BOT]) {
+    assert.equal(protectedUsers.db.runes.getViolationCount(GROUP, sender, 'image'), 0, sender);
+  }
+  assert.ok(!protectedUsers.socket.sent.some((entry) => entry.content.delete));
+  assert.deepEqual(protectedUsers.socket.removed, []);
 });
 
 function groupMentionMessage({
@@ -1454,6 +1692,151 @@ test('Group Status author falls back to the protobuf group-status attribution', 
     },
   });
   assert.equal(result.authorJid, '551199999999@lid');
+});
+
+test('Group Status exemption uses fresh participant admin roles', async (t) => {
+  const { db, socket, handler } = createHarness(t);
+  db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'mercy' });
+
+  let currentMeta = makeGroupMeta({ extra: [{ id: MEMBER, admin: 'admin' }] });
+  socket.groupMetadata = async () => currentMeta;
+  await handler.handleGroupStatus(
+    socket,
+    { key: { id: 'GS-CURRENT-ADMIN' } },
+    { groupJid: GROUP, messageId: 'GS-CURRENT-ADMIN', authorJid: MEMBER },
+  );
+  assert.equal(db.runes.hasEvent(`groupstatus:${GROUP}:GS-CURRENT-ADMIN`, 'groupstatus'), false);
+
+  currentMeta = makeGroupMeta();
+  await handler.handleGroupStatus(
+    socket,
+    { key: { id: 'GS-NORMAL-MEMBER' } },
+    { groupJid: GROUP, messageId: 'GS-NORMAL-MEMBER', authorJid: MEMBER },
+  );
+  assert.equal(db.runes.hasEvent(`groupstatus:${GROUP}:GS-NORMAL-MEMBER`, 'groupstatus'), true);
+});
+
+test('Group Status removes a former admin exemption after fresh metadata shows a normal rejoin', async (t) => {
+  const formerAdminMeta = makeGroupMeta({ extra: [{ id: MEMBER, admin: 'admin' }] });
+  const currentMemberMeta = makeGroupMeta();
+  const { db, socket, handler } = createHarness(t, { groupMeta: formerAdminMeta });
+  db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'mercy' });
+
+  await handler.getGroupMetadata(socket, GROUP);
+  let refreshes = 0;
+  socket.groupMetadata = async () => {
+    refreshes += 1;
+    return currentMemberMeta;
+  };
+  await handler.handleGroupStatus(
+    socket,
+    { key: { id: 'GS-REJOINED-MEMBER' } },
+    { groupJid: GROUP, messageId: 'GS-REJOINED-MEMBER', authorJid: MEMBER },
+  );
+
+  assert.equal(refreshes, 1);
+  assert.equal(db.runes.hasEvent(`groupstatus:${GROUP}:GS-REJOINED-MEMBER`, 'groupstatus'), true);
+});
+
+test('Group Status aborts safely when forced metadata refresh fails despite cached admin data', async (t) => {
+  const staleAdminMeta = makeGroupMeta({ extra: [{ id: MEMBER, admin: 'admin' }] });
+  const { db, socket, handler } = createHarness(t, { groupMeta: staleAdminMeta });
+  db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'exile' });
+  await handler.getGroupMetadata(socket, GROUP);
+
+  const logged = [];
+  handler.logger = {
+    debug: (message) => logged.push(message),
+    warn: (message) => logged.push(message),
+  };
+  socket.groupMetadata = async () => {
+    throw new Error('metadata refresh refused');
+  };
+  await handler.handleGroupStatus(
+    socket,
+    { key: { id: 'GS-REFRESH-FAILED' } },
+    { groupJid: GROUP, messageId: 'GS-REFRESH-FAILED', authorJid: MEMBER },
+  );
+
+  assert.ok(logged.some((message) => /Group Status ignored because metadata .* is unavailable/.test(message)));
+  assert.equal(db.runes.hasEvent(`groupstatus:${GROUP}:GS-REFRESH-FAILED`, 'groupstatus'), false);
+  assert.deepEqual(socket.removed, []);
+  assert.equal(socket.sent.length, 0);
+});
+
+test('Group Status preserves owner, sudo, and ally exemptions', async (t) => {
+  const { db, socket, handler } = createHarness(t);
+  db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'mercy' });
+  db.addOperator(SUDO, OWNER);
+  db.addAlly(GROUP, ALLY, ADMIN);
+
+  for (const [messageId, authorJid] of [
+    ['GS-OWNER', OWNER],
+    ['GS-SUDO', SUDO],
+    ['GS-ALLY', ALLY],
+  ]) {
+    await handler.handleGroupStatus(
+      socket,
+      { key: { id: messageId } },
+      { groupJid: GROUP, messageId, authorJid },
+    );
+    assert.equal(db.runes.hasEvent(`groupstatus:${GROUP}:${messageId}`, 'groupstatus'), false);
+  }
+});
+
+test('Group Status resolves PN/LID aliases without exempting another participant', async (t) => {
+  const memberLid = '777@lid';
+  const adminLid = '888@lid';
+  const groupMeta = {
+    ...makeGroupMeta(),
+    participants: [
+      { id: MEMBER, lid: memberLid },
+      { id: OTHER, lid: adminLid, admin: 'admin' },
+      { id: ADMIN, admin: 'superadmin' },
+      { id: BOT, admin: 'admin' },
+    ],
+  };
+  const { db, socket, handler } = createHarness(t, { groupMeta });
+  db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'mercy' });
+
+  await handler.handleGroupStatus(
+    socket,
+    { key: { id: 'GS-MEMBER-LID' } },
+    { groupJid: GROUP, messageId: 'GS-MEMBER-LID', authorJid: memberLid },
+  );
+  await handler.handleGroupStatus(
+    socket,
+    { key: { id: 'GS-ADMIN-LID' } },
+    { groupJid: GROUP, messageId: 'GS-ADMIN-LID', authorJid: adminLid },
+  );
+
+  assert.equal(db.runes.hasEvent(`groupstatus:${GROUP}:GS-MEMBER-LID`, 'groupstatus'), true);
+  assert.equal(db.runes.hasEvent(`groupstatus:${GROUP}:GS-ADMIN-LID`, 'groupstatus'), false);
+});
+
+test('Group Status still enforces text, photo, and video publications', async (t) => {
+  const { db, socket, handler } = createHarness(t);
+  db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'mercy' });
+  const relays = [];
+  socket.relayMessage = async (...args) => relays.push(args);
+
+  const publications = [
+    ['GS-TEXT-ENFORCE', { conversation: 'status text' }],
+    ['GS-PHOTO-ENFORCE', { imageMessage: { caption: 'status photo' } }],
+    ['GS-VIDEO-ENFORCE', { videoMessage: { caption: 'status video' } }],
+  ];
+  for (const [messageId, message] of publications) {
+    await handler.handleUpsert(socket, {
+      type: 'notify',
+      messages: [{
+        key: { id: messageId, remoteJid: GROUP, participant: MEMBER },
+        message: { groupStatusMessageV2: { message } },
+      }],
+    });
+    assert.equal(db.runes.hasEvent(`groupstatus:${GROUP}:${messageId}`, 'groupstatus'), true);
+  }
+
+  assert.equal(relays.length, 3);
 });
 
 test('Group Status revoke relays the exact protocol key, edit attribute and metadata without claiming deletion confirmation', async () => {
@@ -2027,7 +2410,7 @@ test('linkrune command modes, alias, help and admin permission work', async (t) 
   await executeRuneCommand(help.ctx, 'link');
   const helpText = help.replies[0].text;
   assert.match(helpText, /mercy\|grace\|exile/);
-  assert.match(helpText, /Mercy deletes the link and warns once/);
+  assert.match(helpText, /Mercy deletes the link and warns once every two minutes/);
   assert.match(helpText, /Grace warns on violations 1, 2 and 3/);
   assert.match(helpText, /Exile deletes the link and applies the configured punishment immediately/);
 
@@ -2179,11 +2562,177 @@ test('rune commands load uniquely through the registry', async () => {
   const loaded = await loadCommands(path.join(path.resolve(import.meta.dirname, '..'), 'commands'), logger);
   const names = loaded.all().map((command) => command.name);
   assert.equal(new Set(names).size, names.length);
-  for (const name of ['linkrune', 'mentionrune', 'spamrune', 'botrune', 'callrune']) {
+  for (const name of ['linkrune', 'mentionrune', 'spamrune', 'botrune', 'callrune', 'mediarune']) {
     assert.ok(loaded.get(name), `missing ${name}`);
   }
   assert.equal(loaded.get('linkrune').permissions.includes('admin'), true);
   assert.equal(loaded.get('callrune').permissions.includes('sudo'), true);
+  assert.equal(loaded.get('anti-media'), loaded.get('mediarune'));
+  assert.deepEqual(loaded.get('mediarune').aliases, ['anti-media']);
+});
+
+test('mediarune configures independent category state and preserves modes in global toggles', async (t) => {
+  const db = freshDb(t);
+  db.ensureGroup(GROUP, 'Domain');
+  db.ensureGroup(OTHER_GROUP, 'Other Domain');
+  const command = (await loadCommands(path.join(path.resolve(import.meta.dirname, '..'), 'commands'), logger))
+    .get('mediarune');
+
+  const modes = {
+    sticker: 'exile',
+    image: 'mercy',
+    video: 'grace',
+    audio: 'exile',
+    document: 'mercy',
+  };
+  for (const category of MEDIA_RUNE_CATEGORIES) {
+    const modeCtx = runeCtx(db, { args: [category, 'exile'] });
+    await command.execute(modeCtx.ctx);
+    assert.equal(resolveRuneSetting(db, GROUP, category).enabled, false);
+    assert.equal(resolveRuneSetting(db, GROUP, category).mode, 'exile');
+  }
+  for (const category of MEDIA_RUNE_CATEGORIES) {
+    await command.execute(runeCtx(db, { args: [category, modes[category]] }).ctx);
+    assert.equal(resolveRuneSetting(db, GROUP, category).enabled, false, category);
+    assert.equal(resolveRuneSetting(db, GROUP, category).mode, modes[category], category);
+  }
+  for (const category of MEDIA_RUNE_CATEGORIES) {
+    await command.execute(runeCtx(db, { args: [category, 'on'] }).ctx);
+    assert.equal(resolveRuneSetting(db, GROUP, category).enabled, true, category);
+    await command.execute(runeCtx(db, { args: [category, 'off'] }).ctx);
+    assert.equal(resolveRuneSetting(db, GROUP, category).enabled, false, category);
+  }
+  await command.execute(runeCtx(db, { args: ['image', 'on'] }).ctx);
+  await command.execute(runeCtx(db, { args: ['video', 'grace'] }).ctx);
+  assert.equal(resolveRuneSetting(db, GROUP, 'image').enabled, true);
+  assert.equal(resolveRuneSetting(db, GROUP, 'image').mode, 'mercy');
+  assert.equal(resolveRuneSetting(db, GROUP, 'video').enabled, false);
+  assert.equal(resolveRuneSetting(db, GROUP, 'video').mode, 'grace');
+  assert.equal(resolveRuneSetting(db, OTHER_GROUP, 'image').enabled, false);
+
+  await command.execute(runeCtx(db, { args: ['all', 'on'] }).ctx);
+  for (const category of MEDIA_RUNE_CATEGORIES) {
+    assert.equal(resolveRuneSetting(db, GROUP, category).enabled, true, category);
+    assert.equal(resolveRuneSetting(db, GROUP, category).mode, modes[category], category);
+  }
+  await command.execute(runeCtx(db, { args: ['all', 'off'] }).ctx);
+  for (const category of MEDIA_RUNE_CATEGORIES) {
+    assert.equal(resolveRuneSetting(db, GROUP, category).enabled, false, category);
+    assert.equal(resolveRuneSetting(db, GROUP, category).mode, modes[category], category);
+  }
+
+  const help = runeCtx(db, { args: ['help'] });
+  await command.execute(help.ctx);
+  for (const category of MEDIA_RUNE_CATEGORIES) assert.match(help.replies[0].text, new RegExp(`mediarune ${category}`));
+  for (const action of ['on', 'off', 'mercy', 'grace', 'exile']) {
+    assert.match(help.replies[0].text, new RegExp(`<type> ${action}`));
+  }
+  assert.match(help.replies[0].text, /mediarune all on/);
+  assert.match(help.replies[0].text, /mediarune all off/);
+  const defaultListing = runeCtx(db, { args: [] });
+  await command.execute(defaultListing.ctx);
+  for (const category of MEDIA_RUNE_CATEGORIES) {
+    assert.match(defaultListing.replies[0].text, new RegExp(`├── ${category}`));
+  }
+  assert.match(defaultListing.replies[0].text, /├── all — supports all on and all off/);
+  assert.match(defaultListing.replies[0].text, /├── status — show current settings/);
+  assert.match(defaultListing.replies[0].text, /└── help — display usage instructions/);
+  const status = runeCtx(db, { args: ['status'] });
+  await command.execute(status.ctx);
+  assert.match(status.replies[0].text, /DISABLED/);
+  assert.match(status.replies[0].text, /MODE GRACE/);
+
+  const member = runeCtx(db, { isAdmin: false, senderJid: MEMBER, args: ['image', 'on'] });
+  await assert.rejects(() => command.execute(member.ctx), /Only group admins/);
+
+  for (const args of [['picture', 'on'], ['sticker', 'activate'], ['unknown'], ['sticker']]) {
+    await assert.rejects(() => command.execute(runeCtx(db, { args }).ctx), CommandError);
+  }
+
+  const dispatch = createHarness(t);
+  dispatch.db.ensureGroup(GROUP, 'Test Domain');
+  dispatch.handler.registry = await loadCommands(path.join(path.resolve(import.meta.dirname, '..'), 'commands'), logger);
+  const parsed = parseCommand('!anti-media sticker mercy', '!');
+  assert.deepEqual(parsed, {
+    name: 'anti-media',
+    args: ['sticker', 'mercy'],
+    argsText: 'sticker mercy',
+  });
+  await dispatch.handler.processMessage(
+    dispatch.socket,
+    makeMessage({ id: 'MEDIA-ALIAS-COMMAND', sender: ADMIN, text: '!anti-media sticker mercy' }),
+  );
+  assert.equal(resolveRuneSetting(dispatch.db, GROUP, 'sticker').enabled, false);
+  assert.equal(resolveRuneSetting(dispatch.db, GROUP, 'sticker').mode, 'mercy');
+});
+
+test('Media Rune settings persist across database reopen and remain group-scoped', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-media-rune-'));
+  const filePath = path.join(dir, 'nexus-core.db');
+  const first = new NexusDatabase(filePath);
+  first.runes.setSetting(GROUP, 'sticker', { enabled: true, mode: 'exile' });
+  first.runes.setSetting(OTHER_GROUP, 'sticker', { enabled: false, mode: 'mercy' });
+  first.close();
+  const reopened = new NexusDatabase(filePath);
+  t.after(() => {
+    reopened.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  assert.deepEqual(
+    [resolveRuneSetting(reopened, GROUP, 'sticker').enabled, resolveRuneSetting(reopened, GROUP, 'sticker').mode],
+    [true, 'exile'],
+  );
+  assert.deepEqual(
+    [resolveRuneSetting(reopened, OTHER_GROUP, 'sticker').enabled, resolveRuneSetting(reopened, OTHER_GROUP, 'sticker').mode],
+    [false, 'mercy'],
+  );
+});
+
+test('Media Rune detects nested media variants and enforces only enabled categories', async (t) => {
+  const variants = [
+    ['sticker', { stickerMessage: {} }],
+    ['image', { ephemeralMessage: { message: { imageMessage: {} } } }],
+    ['video', { viewOnceMessageV2: { message: { videoMessage: {} } } }],
+    ['audio', { viewOnceMessageV2Extension: { message: { audioMessage: { ptt: true } } } }],
+    ['document', { ephemeralMessage: { message: { documentWithCaptionMessage: { message: { documentMessage: {} } } } } }],
+  ];
+  for (const [category, message] of variants) {
+    assert.equal(detectMediaRuneCategory(message), category);
+  }
+  assert.equal(detectMediaRuneCategory({ conversation: 'ordinary text' }), null);
+
+  const { db, socket, handler } = createHarness(t);
+  db.ensureGroup(GROUP, 'Test Domain');
+  for (const [category] of variants) db.runes.setSetting(GROUP, category, { enabled: true, mode: 'grace' });
+  for (let index = 0; index < variants.length; index += 1) {
+    const [category, message] = variants[index];
+    await handler.processMessage(socket, makeMessage({ id: `MEDIA-${index}`, message }));
+    assert.equal(db.runes.getViolationCount(GROUP, MEMBER, category), 1, category);
+    assert.ok(socket.sent.some((entry) => entry.content.delete?.id === `MEDIA-${index}`), category);
+  }
+  const duplicate = makeMessage({ id: 'MEDIA-DUP', message: { imageMessage: {} } });
+  await handler.processMessage(socket, duplicate);
+  await handler.processMessage(socket, duplicate);
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'image'), 2);
+
+  const disabled = createHarness(t);
+  disabled.db.ensureGroup(GROUP, 'Test Domain');
+  disabled.db.runes.setSetting(GROUP, 'image', { enabled: true, mode: 'mercy' });
+  await disabled.handler.processMessage(disabled.socket, makeMessage({ id: 'DISABLED-VIDEO', message: { videoMessage: {} } }));
+  await disabled.handler.processMessage(disabled.socket, makeMessage({ id: 'ENABLED-IMAGE', message: { imageMessage: {} } }));
+  await disabled.handler.processMessage(disabled.socket, makeMessage({ id: 'PLAIN-TEXT', text: 'plain text' }));
+  assert.ok(!disabled.socket.sent.some((entry) => entry.content.delete?.id === 'DISABLED-VIDEO'));
+  assert.ok(disabled.socket.sent.some((entry) => entry.content.delete?.id === 'ENABLED-IMAGE'));
+  assert.ok(!disabled.socket.sent.some((entry) => entry.content.delete?.id === 'PLAIN-TEXT'));
+  assert.equal(disabled.db.runes.getViolationCount(GROUP, MEMBER, 'image'), 0);
+  assert.ok(disabled.socket.sent.some((entry) => entry.content.text?.includes('MODE: MERCY')));
+  disabled.db.runes.setSetting(GROUP, 'video', { enabled: true, mode: 'exile' });
+  await disabled.handler.processMessage(
+    disabled.socket,
+    makeMessage({ id: 'EXILE-VIDEO', message: { ptvMessage: {} } }),
+  );
+  assert.deepEqual(disabled.socket.removed, [MEMBER]);
+  assert.ok(disabled.socket.sent.some((entry) => entry.content.delete?.id === 'EXILE-VIDEO'));
 });
 
 test('mercy events survive prune and reset clears the mercy mark', (t) => {

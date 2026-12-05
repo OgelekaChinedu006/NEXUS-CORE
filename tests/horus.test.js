@@ -27,6 +27,8 @@ const GROUP = '120363000000000000@g.us';
 const BOT = '999@s.whatsapp.net';
 const IMAGE = Buffer.from('horus-image');
 const VIDEO = Buffer.from('horus-video');
+const STATIC_STICKER = Buffer.from('static-webp');
+const ANIMATED_STICKER = Buffer.from('animated-webp');
 
 let registryPromise;
 function registry() {
@@ -519,6 +521,121 @@ test('Erasure Watch recovers cached media and protocolMessage revokes', async ()
   monitor.observeUpsert(socket, protocol, { chatJid: GROUP, senderJid: MEMBER, fromMe: false });
   await monitor.waitForIdle();
   assert.ok(sent.some((entry) => /Original content was not cached/.test(entry.content.text || '')));
+});
+
+test('Erasure Watch recovers static and animated stickers as sticker payloads', async () => {
+  const db = new NexusDatabase(':memory:');
+  setHorusWatch(db, HORUS_ERASE_SETTING, true);
+  const sent = [];
+  const downloads = [];
+  const socket = {
+    async sendMessage(jid, content) {
+      sent.push({ jid, content });
+      return { key: { id: `sticker-${sent.length}` } };
+    },
+  };
+  const monitor = createHorusMonitor({
+    db,
+    config: config(),
+    logger,
+    downloadMedia: async (inspected) => {
+      downloads.push(inspected);
+      return inspected.isAnimated ? ANIMATED_STICKER : STATIC_STICKER;
+    },
+  });
+
+  for (const [id, isAnimated] of [['ST1', false], ['ST2', true]]) {
+    const original = {
+      key: { id, remoteJid: GROUP, participant: MEMBER, fromMe: false },
+      message: {
+        stickerMessage: {
+          mimetype: 'image/webp',
+          isAnimated,
+          directPath: `/stickers/${id}`,
+        },
+      },
+    };
+    monitor.observeUpsert(socket, original, { chatJid: GROUP, senderJid: MEMBER, fromMe: false });
+    await monitor.handleUpdates(socket, [
+      { key: original.key, update: { messageStubType: 'REVOKE' } },
+    ]);
+  }
+  await monitor.waitForIdle();
+
+  assert.deepEqual(
+    downloads.map(({ kind, downloadType, mimetype, isAnimated }) => ({
+      kind,
+      downloadType,
+      mimetype,
+      isAnimated,
+    })),
+    [
+      { kind: 'sticker', downloadType: 'sticker', mimetype: 'image/webp', isAnimated: false },
+      { kind: 'sticker', downloadType: 'sticker', mimetype: 'image/webp', isAnimated: true },
+    ],
+  );
+  const stickers = sent.filter(({ content }) => content.sticker);
+  assert.equal(stickers.length, 2);
+  assert.deepEqual(
+    stickers.map(({ content }) => ({
+      sticker: content.sticker,
+      mimetype: content.mimetype,
+      isAnimated: content.isAnimated,
+    })),
+    [
+      { sticker: STATIC_STICKER, mimetype: 'image/webp', isAnimated: false },
+      { sticker: ANIMATED_STICKER, mimetype: 'image/webp', isAnimated: true },
+    ],
+  );
+  assert.equal(sent.filter(({ content }) => /Erasure Watch/.test(content.text || '')).length, 2);
+  assert.ok(sent.every(({ jid }) => jid === OWNER));
+  db.close();
+});
+
+test('Erasure Watch reports unavailable and uncached stickers without false recovery', async () => {
+  const db = new NexusDatabase(':memory:');
+  setHorusWatch(db, HORUS_ERASE_SETTING, true);
+  const sent = [];
+  let downloadCount = 0;
+  const socket = {
+    async sendMessage(jid, content) {
+      sent.push({ jid, content });
+      return { key: { id: `missing-sticker-${sent.length}` } };
+    },
+  };
+  const monitor = createHorusMonitor({
+    db,
+    config: config(),
+    logger,
+    downloadMedia: async () => {
+      downloadCount += 1;
+      throw new Error('sticker media unavailable');
+    },
+  });
+  const original = {
+    key: { id: 'UNAVAILABLE', remoteJid: GROUP, participant: MEMBER, fromMe: false },
+    message: { stickerMessage: { mimetype: 'image/webp', directPath: '/expired' } },
+  };
+
+  monitor.observeUpsert(socket, original, { chatJid: GROUP, senderJid: MEMBER, fromMe: false });
+  await monitor.handleUpdates(socket, [
+    { key: original.key, update: { messageStubType: 'REVOKE' } },
+  ]);
+  await monitor.handleUpdates(socket, [
+    {
+      key: { id: 'UNCACHED', remoteJid: GROUP, participant: MEMBER, fromMe: false },
+      update: { messageStubType: 'REVOKE' },
+    },
+  ]);
+  await monitor.waitForIdle();
+
+  assert.equal(downloadCount, 1);
+  assert.equal(sent.some(({ content }) => content.sticker), false);
+  assert.match(sent[0].content.text, /Type: sticker/);
+  assert.match(sent[0].content.text, /could not be recovered/);
+  assert.match(sent[1].content.text, /Original content was not cached/);
+  assert.equal(sent.every(({ jid }) => jid === OWNER), true);
+  db.close();
 });
 
 test('Erasure Watch off after joint on does not forward deletions', async () => {
