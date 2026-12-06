@@ -138,16 +138,26 @@ test('arise renders a menu whose advertised count matches the registry', async (
   const { ctx, replies } = context({ registry: loaded, args: [], argsText: '' });
   await loaded.get('arise').execute(ctx);
   assert.equal(replies.length, 1);
-  assert.match(replies[0].text, new RegExp(`COMMANDS: ${loaded.size}`));
-  assert.match(replies[0].text, /SHRINE OF THE KING/);
-  assert.match(replies[0].text, /!beg <command>/);
-  assert.match(replies[0].text, /^╭━━『 TEST CORE 』━━╮/);
-  assert.match(replies[0].text, /┣━━〔 ✦ SHRINE 〕\n┃ ⌁ !arise/);
-  assert.doesNotMatch(replies[0].text, /┃\n┣━━〔 ✦/);
-  assert.doesNotMatch(replies[0].text, /〕\n┃\n┃ ⌁/);
-  for (const command of loaded.all()) {
-    assert.match(replies[0].text, new RegExp(`┃ ⌁ ${ctx.prefix}${command.name}$`, 'm'), `missing ${command.name}`);
-  }
+  assert.match(replies[0].text, /THE IMPERIAL INDEX/);
+  assert.match(replies[0].text, /TEN DOMAINS/);
+  assert.match(replies[0].text, /ONE SOVEREIGN/);
+  assert.match(replies[0].text, /^╔═══〔 𖤍 〕/);
+  const expectedEntries = [
+    "║ Ⅰ 𓂀 ╔══〔 THE SHRINE 〕══╗\n║    └─⟡ The King's Origin",
+    '║ Ⅱ ♜ ╔══〔 DOMAIN 〕══╗\n║    └─⟡ Territorial Authority',
+    '║ Ⅲ ⛨ ╔══〔 SECURITY 〕══╗\n║    └─⟡ Laws and Defense',
+    '║ Ⅳ ♛ ╔══〔 SOVEREIGN 〕══╗\n║    └─⟡ Absolute Authority',
+    '║ Ⅴ ᛟ ╔══〔 ATLAS RUNES 〕══╗\n║    └─⟡ Ancient Inscriptions',
+    '║ Ⅵ ◈ ╔══〔 ECONOMY 〕══╗\n║    └─⟡ The Royal Treasury',
+    '║ Ⅶ ⌬ ╔══〔 CHAOS 〕══╗\n║    └─⟡ Trials and Games',
+    '║ Ⅷ ☼ ╔══〔 THE ORACLE 〕══╗\n║    └─⟡ Divine Intelligence',
+    '║ Ⅸ 𖤍 ╔══〔 THE RELIC 〕══╗\n║    └─⟡ Media and Relics',
+    '║ Ⅹ ⚙ ╔══〔 UTILITIES 〕══╗\n║    └─⟡ Sovereign Instruments',
+  ];
+  for (const entry of expectedEntries) assert.ok(replies[0].text.includes(entry), entry);
+  assert.doesNotMatch(replies[0].text, /!arise/);
+  assert.doesNotMatch(replies[0].text, /!beg/);
+  assert.doesNotMatch(replies[0].text, /DOMAIN CONTROL|THE CHAOS REALM|THE ORACLE SANCTUM|THE RELIC SANCTUM/);
 });
 
 test('arise image captions keep one command per line under the 1024 limit', async () => {
@@ -164,17 +174,8 @@ test('arise image captions keep one command per line under the 1024 limit', asyn
   assert.ok(contents[0].image?.url);
   const caption = contents[0].caption;
   assert.ok(caption.length <= 1024);
-  assert.match(caption, new RegExp(`COMMANDS: ${loaded.size}`));
-  assert.match(caption, /^╭━━『 TEST CORE 』━━╮/);
-  assert.match(caption, /┣━━〔 ✦ SHRINE 〕\n!arise\n!beg/);
-  assert.match(caption, /!vessel\n┣━━〔 ✦ DOMAIN CONTROL 〕/);
-  assert.doesNotMatch(caption, /┃\n┣━━〔 ✦/);
-  assert.doesNotMatch(caption, /〕\n┃\n!/);
-  assert.doesNotMatch(caption, /!arise, !beg/);
-  const listed = new Set(caption.split('\n').filter((line) => line.startsWith(ctx.prefix)));
-  for (const command of loaded.all()) {
-    assert.ok(listed.has(`${ctx.prefix}${command.name}`), `missing ${command.name}`);
-  }
+  assert.match(caption, /THE IMPERIAL INDEX/);
+  assert.doesNotMatch(caption, /!arise/);
 });
 
 test('arise filters categories and rejects unknown categories', async () => {
@@ -192,6 +193,101 @@ test('arise filters categories and rejects unknown categories', async () => {
   await loaded.get('arise').execute(unknown.ctx);
   assert.match(unknown.replies[0].text, /UNKNOWN DOMAIN/);
   assert.match(unknown.replies[0].text, /Available domains/);
+  assert.match(unknown.replies[0].text, /!the shrine/);
+  assert.match(unknown.replies[0].text, /!atlas-runes/);
+  assert.match(unknown.replies[0].text, /!utilities/);
+});
+
+test('arise renders every populated category submenu with only its registered commands', async () => {
+  const loaded = await registry();
+  const categoryTriggers = {
+    general: 'the shrine',
+    domain: 'domain',
+    security: 'security',
+    sovereign: 'sovereign',
+    'atlas-rune': 'atlas-runes',
+    economy: 'economy',
+    fun: 'chaos',
+    ai: 'oracle',
+    media: 'relic',
+    utility: 'utilities',
+  };
+  const categoryIdentities = {
+    general: 'THE SHRINE',
+    domain: 'DOMAIN',
+    security: 'SECURITY',
+    sovereign: 'SOVEREIGN',
+    'atlas-rune': 'ATLAS RUNES',
+    economy: 'ECONOMY',
+    fun: 'CHAOS',
+    ai: 'THE ORACLE',
+    media: 'THE RELIC',
+    utility: 'UTILITIES',
+  };
+  assert.equal(loaded.categories().length, 10);
+
+  for (const category of loaded.categories()) {
+    const trigger = categoryTriggers[category.id];
+    const { ctx, replies } = context({
+      registry: loaded,
+      args: [trigger],
+      argsText: trigger,
+    });
+    await loaded.get('arise').execute(ctx);
+    assert.equal(replies.length, 1);
+    assert.ok(replies[0].text.length <= 1024);
+    assert.ok(replies[0].text.includes(`· ${categoryIdentities[category.id]}`));
+    assert.doesNotMatch(replies[0].text, /DOMAIN CONTROL|THE CHAOS REALM|THE ORACLE SANCTUM|THE RELIC SANCTUM/);
+
+    const names = new Set(category.commands.map((command) => command.name));
+    for (const command of category.commands) {
+      assert.match(replies[0].text, new RegExp(`!${command.name}(?:\\n|$)`));
+    }
+    for (const other of loaded.categories()) {
+      if (other.id === category.id) continue;
+      for (const command of other.commands) {
+        if (!names.has(command.name)) {
+          assert.doesNotMatch(replies[0].text, new RegExp(`!${command.name}(?:\\n|$)`));
+        }
+      }
+    }
+  }
+});
+
+test('category command conflicts preserve vigil wealth and sovereign-info access', async () => {
+  const loaded = await registry();
+  assert.equal(loaded.get('vigil').aliases.includes('security'), true);
+  assert.equal(loaded.get('wealth').aliases.includes('economy'), true);
+  assert.equal(loaded.get('sovereign').aliases.includes('sovereign-info'), true);
+  assert.equal(loaded.get('vigil').aliases.includes('security-status'), true);
+  assert.equal(loaded.get('wealth').aliases.includes('economy-status'), true);
+  assert.equal(loaded.get('oracle').aliases.includes('oracle-info'), true);
+  assert.equal(loaded.get('sovereign-info'), loaded.get('sovereign'));
+  assert.equal(loaded.get('vigil'), loaded.get('security'));
+  assert.equal(loaded.get('wealth'), loaded.get('economy'));
+  assert.equal(loaded.get('oracle-info'), loaded.get('oracle'));
+  assert.equal(loaded.get('security-status'), loaded.get('vigil'));
+  assert.equal(loaded.get('economy-status'), loaded.get('wealth'));
+});
+
+test('category submenu caption keeps the shared image delivery path', async () => {
+  const loaded = await registry();
+  const contents = [];
+  const { ctx, replies } = context({
+    registry: loaded,
+    args: ['oracle'],
+    argsText: 'oracle',
+  });
+  ctx.replyContent = async (content) => {
+    contents.push(content);
+    return { ok: true };
+  };
+  await loaded.get('arise').execute(ctx);
+  assert.equal(replies.length, 0);
+  assert.equal(contents.length, 1);
+  assert.ok(contents[0].image?.url);
+  assert.match(contents[0].caption, /· THE ORACLE/);
+  assert.match(contents[0].caption, /!thoth/);
 });
 
 test('beg reports precise usage and rejects unknown commands', async () => {

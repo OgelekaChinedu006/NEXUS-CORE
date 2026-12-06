@@ -32,6 +32,7 @@ async function main() {
   ensureStorage(config);
   const lock = new InstanceLock(path.join(config.sessionDir, config.instanceLockFile));
   lock.acquire();
+  process.once('exit', () => lock.release());
 
   let db = null;
   let handler = null;
@@ -42,7 +43,6 @@ async function main() {
   const shutdown = async (signal, exitCode = 0) => {
     if (shuttingDown) {
       logger.warn('Forced shutdown requested.');
-      lock.release();
       process.exit(1);
     }
     shuttingDown = true;

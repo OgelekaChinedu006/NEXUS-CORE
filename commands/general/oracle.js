@@ -261,7 +261,7 @@ const TACTICS = [
 
 export default {
   name: 'oracle',
-  aliases: [],
+  aliases: ['oracle-info'],
   description: 'Receive a dated prophecy for the current cycle.',
   category: 'general',
   usage: 'oracle [question]',

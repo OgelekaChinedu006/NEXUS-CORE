@@ -152,22 +152,22 @@ Owners and operators bypass group security wards. Allies bypass wards but do not
 
 ## Commands
 
-Use `!arise` for the live list and `!beg <command>` for usage, aliases, permissions, and cooldown. The menu is generated from the registry, so the advertised count is always the real count.
+Use `!arise`, `!menu`, or `!commands` for the Imperial Index. Open categories with `!the shrine`, `!domain`, `!security`, `!sovereign`, `!atlas-runes`, `!economy`, `!chaos`, `!oracle`, `!relic`, or `!utilities`. Use `!beg <command>` for usage, aliases, permissions, and cooldown. The menu is generated from the registry.
 
 Individual silence supports `!silence @user` for indefinite silence and `!silence @user 30s`, `30m`, or `2h` for temporary silence. Durations must be positive whole numbers and may not exceed 365 days. Reply to a participant's message to target them without a mention. Use `!unsilence @user` or reply with `!unsilence` to remove their silence. `!silence`/`!mute` without a target and `!release`/`!unmute` retain their group-wide behavior.
 
-Implemented categories and commands (62 total):
+Implemented categories and commands:
 
-- **General (13):** `arise`, `beg`, `pulse`, `manifest`, `eternity`, `sovereign`, `territory`, `dominion`, `footprint`, `soulscan`, `vessel`, `oracle`, `sigil`
-- **Domain control (17):** `cleave`, `silence`, `unsilence`, `release`, `ascend`, `crush`, `dismantle`, `summon`, `shadowtag`, `condemn`, `pardon`, `domainlink`, `exile`, `liberate`, `lockdown`, `purge`, `edict`
-- **Security (13):** `malevolent`, `profanity`, `overwhelm`, `vigil`, `judgment`, `welcome`, `departure`, `farewell`, `law`, `doctrine`, `inscribe`, `seal`, `unseal`
-- **Sovereign (5):** `regime`, `edictor`, `reawaken`, `alliance`, `absence`
-- **Economy (7):** `tribute`, `labor`, `excavate`, `treasury`, `transfer`, `hierarchy`, `wealth`
-- **Utility (7):** `climate`, `lingua`, `equation`, `chronos`, `coordinates`, `shorten`, `inspect`
+- **THE SHRINE:** `arise`, `beg`, `pulse`, `manifest`, `eternity`, `sovereign`, `territory`, `dominion`, `footprint`, `soulscan`, `vessel`, `oracle`, `sigil`
+- **DOMAIN:** `cleave`, `silence`, `unsilence`, `release`, `ascend`, `crush`, `dismantle`, `summon`, `shadowtag`, `condemn`, `pardon`, `domainlink`, `exile`, `liberate`, `lockdown`, `purge`, `edict`
+- **SECURITY:** `malevolent`, `profanity`, `overwhelm`, `vigil`, `judgment`, `welcome`, `departure`, `farewell`, `law`, `doctrine`, `inscribe`, `seal`, `unseal`
+- **SOVEREIGN:** `regime`, `edictor`, `reawaken`, `alliance`, `absence`
+- **ECONOMY:** `tribute`, `labor`, `excavate`, `treasury`, `transfer`, `hierarchy`, `wealth`
+- **UTILITIES:** `climate`, `lingua`, `equation`, `chronos`, `coordinates`, `shorten`, `inspect`
 
 ### Priority roadmap coverage
 
-All commands in roadmap section E are implemented: general, domain control, security, and sovereign priorities. In particular, `farewell`, `law`, `doctrine`, `regime`, `edictor`, `reawaken`, `alliance`, and `absence` were added after the initial foundation.
+All commands in roadmap section E are implemented: THE SHRINE, DOMAIN, SECURITY, and SOVEREIGN priorities. In particular, `farewell`, `law`, `doctrine`, `regime`, `edictor`, `reawaken`, `alliance`, and `absence` were added after the initial foundation.
 
 ### Staged catalogue
 
@@ -175,12 +175,12 @@ These planned commands are intentionally not registered yet. They do not appear 
 
 | Category | Planned commands | Status |
 | --- | --- | --- |
-| AI | `incantation`, `genesis`, `nightmare`, `roastcurse`, `transmute`, `voicecurse`, `prophecy`, `revelation`, `dreamscape` | Not implemented. `AIService` provider exists; requires credentials. TTS/voice is not implemented. |
-| Media | `manifestimage`, `relic`, `cursedtext`, `sever`, `unveil`, `resonance`, `echoes`, `inferno`, `specter`, `rift`, `visions`, `abyss`, `omnivision` | Not implemented. `MediaService` supports image generation, Wikimedia relic search, Wikipedia knowledge, and waifu/neko SFW images. Image credentials are required. |
-| Fun | `mockery`, `apparition`, `confession`, `ordeal`, `soulbond`, `roast`, `favor`, `fate`, `omen`, `dicecurse`, `duel`, `trial`, `foresight`, `executioner`, `covenant`, `forbiddenknowledge`, `insight`, `verdict`, `fateweaver`, `wanted` | Not implemented. `confessions` storage exists. Overlaps with `oracle`, `sigil`, and `soulscan` must be resolved before registering duplicates. |
-| Economy | `offering`, `transgression`, `reliquary`, `acquire`, `inventory`, `evolution` | Not implemented. Requires an item/inventory/level schema. Core balance commands are live. |
+| THE ORACLE | `incantation`, `genesis`, `nightmare`, `roastcurse`, `transmute`, `voicecurse`, `prophecy`, `revelation`, `dreamscape` | Not implemented. `AIService` provider exists; requires credentials. TTS/voice is not implemented. |
+| THE RELIC | `manifestimage`, `relic`, `cursedtext`, `sever`, `unveil`, `resonance`, `echoes`, `inferno`, `specter`, `rift`, `visions`, `abyss`, `omnivision` | Not implemented. `MediaService` supports image generation, Wikimedia relic search, Wikipedia knowledge, and waifu/neko SFW images. Image credentials are required. |
+| CHAOS | `mockery`, `apparition`, `confession`, `ordeal`, `soulbond`, `roast`, `favor`, `fate`, `omen`, `dicecurse`, `duel`, `trial`, `foresight`, `executioner`, `covenant`, `forbiddenknowledge`, `insight`, `verdict`, `fateweaver`, `wanted` | Not implemented. `confessions` storage exists. Overlaps with `oracle`, `sigil`, and `soulscan` must be resolved before registering duplicates. |
+| ECONOMY | `offering`, `transgression`, `reliquary`, `acquire`, `inventory`, `evolution` | Not implemented. Requires an item/inventory/level schema. Core balance commands are live. |
 | Anime/Art | `waifu`, `neko`, `lore`, `vesselinfo`, `animeprophecy`, `distortion`, `simulation`, `hellfire`, `void`, `demonmark`, `phantomcode` | Not implemented. `AnimeService` supports Jikan anime/character search, and `MediaService` supports waifu/neko. |
-| Utility | `climate`, `lingua`, `equation`, `chronos`, `coordinates`, `shorten`, `inspect` | Implemented. |
+| UTILITIES | `climate`, `lingua`, `equation`, `chronos`, `coordinates`, `shorten`, `inspect` | Implemented. |
 
 Overlapping behaviour is resolved by keeping one registered command per responsibility. For example, `law` stores group rules, while `edict` broadcasts a message; `doctrine` manages the warning threshold, while `judgment` reads the ledger.
 

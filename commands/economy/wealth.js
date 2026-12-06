@@ -2,7 +2,7 @@ import { fullFrame } from '../../lib/formatter.js';
 
 export default {
   name: 'wealth',
-  aliases: ['economy'],
+  aliases: ['economy', 'economy-status'],
   description: 'Survey the total cursed wealth circulating in the vessel.',
   category: 'economy',
   usage: 'wealth',

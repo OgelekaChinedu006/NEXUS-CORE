@@ -45,6 +45,7 @@ import {
   enforceProfanityViolation,
   resolveProfanitySetting,
 } from '../lib/profanity.js';
+import { resolveCategoryTrigger } from '../lib/registry.js';
 
 const WRAPPER_KEYS = [
   'ephemeralMessage',
@@ -127,6 +128,10 @@ export function parseCommand(text, prefix) {
   const argsText = (match[2] || '').trim();
   const args = argsText ? argsText.split(/\s+/) : [];
   return { name, args, argsText };
+}
+
+export function isCiphertextStub(msg) {
+  return msg?.messageStubType === 2;
 }
 
 export function extractTargets({ message, text = '', mentions = [] }) {
@@ -587,6 +592,12 @@ class MessageHandler {
       return;
     }
     if (!key.id) return;
+    if (isCiphertextStub(msg)) {
+      this.logger.debug(
+        `Ciphertext stub skipped because decrypted content is unavailable (message ${key.id}).`,
+      );
+      return;
+    }
 
     const botJid = normalizeJid(socket.user?.id);
     const ownerJid = this.config.ownerJid;
@@ -682,7 +693,7 @@ class MessageHandler {
     const resolved = resolveIncomingContent(msg.message);
     const text = getMessageText(resolved);
     const prefix = resolvePrefix({ group, db: this.db, config: this.config });
-    const parsed = parseCommand(text, prefix);
+    let parsed = parseCommand(text, prefix);
     const mentions = getContextInfo(resolved)?.mentionedJid || [];
     const targets = extractTargets({ message: msg.message, text: parsed?.argsText || text, mentions });
     const targetJid = targets[0] || null;
@@ -742,6 +753,20 @@ class MessageHandler {
         isAdmin,
       });
       return;
+    }
+
+    const categoryTrigger = parsed.args.length === 0
+      ? parsed.name
+      : parsed.name === 'the' && parsed.args.length === 1
+        ? `${parsed.name} ${parsed.args[0]}`
+        : null;
+    const categoryId = resolveCategoryTrigger(categoryTrigger);
+    if (categoryId) {
+      parsed = {
+        name: 'arise',
+        args: [categoryId],
+        argsText: categoryId,
+      };
     }
 
     const command = this.registry.get(parsed.name);

@@ -162,6 +162,7 @@ test('command context preserves the cached fromMe key for private quoted message
         receivedKey = ctx.quoted.key;
       },
     });
+
     const { handler, socket } = createHarness(t, { commands: [command] });
     const originalKey = {
       id: `quoted-private-${fromMe}`,
@@ -198,6 +199,122 @@ test('command context preserves the cached fromMe key for private quoted message
       },
     });
     assert.deepEqual(receivedKey, originalKey);
+  }
+});
+
+test('ciphertext stubs do not claim deduplication and later recovered content can execute', async (t) => {
+  const { handler, socket } = createHarness(t);
+  const stub = makeMessage({
+    id: 'RECOVERABLE-CIPHERTEXT',
+    text: '!echo recovered',
+  });
+  stub.messageStubType = 2;
+  stub.messageStubParameters = ['Bad MAC'];
+  await handler.processMessage(socket, stub);
+
+  await handler.processMessage(socket, makeMessage({
+    id: 'RECOVERABLE-CIPHERTEXT',
+    text: '!echo recovered',
+  }));
+  await handler.processMessage(socket, makeMessage({
+    id: 'RECOVERABLE-CIPHERTEXT',
+    text: '!echo recovered',
+  }));
+  assert.deepEqual(
+    socket.sent.map(({ content }) => content.text),
+    ['echo:recovered'],
+  );
+});
+
+test('empty unsupported messages do not corrupt duplicate protection', async (t) => {
+  const { db, handler, socket } = createHarness(t);
+  const unsupported = makeMessage({
+    id: 'EMPTY-OR-UNSUPPORTED',
+    text: '',
+  });
+  unsupported.message = { reactionMessage: {} };
+  await handler.processMessage(socket, unsupported);
+  assert.equal(db.claimMessage('EMPTY-OR-UNSUPPORTED', MEMBER), false);
+});
+
+test('category selectors route exact commands and preserve conflicting command aliases', async (t) => {
+  const arise = makeCommand({
+    name: 'arise',
+    aliases: ['menu', 'commands'],
+    async execute(ctx) {
+      await ctx.reply(`category:${ctx.args[0]}`);
+    },
+  });
+  const vigil = makeCommand({
+    name: 'vigil',
+    aliases: ['security', 'security-status'],
+    async execute(ctx) {
+      await ctx.reply('command:vigil');
+    },
+  });
+  const wealth = makeCommand({
+    name: 'wealth',
+    aliases: ['economy', 'economy-status'],
+    async execute(ctx) {
+      await ctx.reply('command:wealth');
+    },
+  });
+  const sovereign = makeCommand({
+    name: 'sovereign',
+    aliases: ['owner', 'sovereign-info'],
+    async execute(ctx) {
+      await ctx.reply('command:sovereign');
+    },
+  });
+  const oracle = makeCommand({
+    name: 'oracle',
+    aliases: ['oracle-info'],
+    async execute(ctx) {
+      await ctx.reply('command:oracle');
+    },
+  });
+  const { handler, socket } = createHarness(t, {
+    commands: [arise, vigil, wealth, sovereign, oracle],
+    config: {
+      prefix: '?',
+      rateLimit: { windowMs: 10000, maxCommands: 20, noticeCooldownMs: 1000 },
+    },
+  });
+  const selectors = [
+    ['THE SHRINE', 'general'],
+    ['domain', 'domain'],
+    ['security', 'security'],
+    ['sovereign', 'sovereign'],
+    ['ATLAS-RUNES', 'atlas-rune'],
+    ['economy', 'economy'],
+    ['chaos', 'fun'],
+    ['oracle', 'ai'],
+    ['relic', 'media'],
+    ['utilities', 'utility'],
+  ];
+
+  for (const [index, [selector]] of selectors.entries()) {
+    await handler.processMessage(socket, makeMessage({
+      id: `CATEGORY-${index}`,
+      text: `?${selector}`,
+    }));
+  }
+  assert.deepEqual(
+    socket.sent.slice(0, selectors.length).map(({ content }) => content.text),
+    selectors.map(([, categoryId]) => `category:${categoryId}`),
+  );
+
+  for (const [index, [alias, expected]] of [
+    ['security-status', 'command:vigil'],
+    ['economy-status', 'command:wealth'],
+    ['sovereign-info', 'command:sovereign'],
+    ['oracle-info', 'command:oracle'],
+  ].entries()) {
+    await handler.processMessage(socket, makeMessage({
+      id: `ALIAS-${index}`,
+      text: `?${alias}`,
+    }));
+    assert.equal(socket.sent.at(-1).content.text, expected);
   }
 });
 

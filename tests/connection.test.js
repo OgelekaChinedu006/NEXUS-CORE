@@ -7,6 +7,7 @@ import {
   buildConnectionSuccessMessage,
   notifyOwnerConnectionSuccess,
   resolvePrivateOwnerJid,
+  resolveWhatsAppWebVersion,
 } from '../connection/connection.js';
 import { createLogger } from '../lib/logger.js';
 
@@ -31,6 +32,138 @@ test('computeBackoff normalizes invalid attempts and never returns a negative de
   assert.equal(computeBackoff(0, options), 1000);
   assert.equal(computeBackoff(-4, options), 1000);
   assert.equal(computeBackoff(Number.NaN, options), 1000);
+});
+
+test('resolveWhatsAppWebVersion uses a valid live WhatsApp Web version', async () => {
+  const liveVersion = [2, 3000, 1234567890];
+  const resolution = await resolveWhatsAppWebVersion({
+    fetchVersion: async () => ({ version: liveVersion, isLatest: true }),
+  });
+  assert.deepEqual(resolution, { version: liveVersion, isLatest: true });
+});
+
+test('resolveWhatsAppWebVersion requires an exact true flag and a well-formed result', async () => {
+  const fallbackVersion = [2, 3000, 987654321];
+  const malformedResults = [
+    ['string isLatest', { version: [2, 3000, 123], isLatest: 'true' }],
+    ['numeric isLatest', { version: [2, 3000, 123], isLatest: 1 }],
+    ['missing isLatest', { version: [2, 3000, 123] }],
+    ['null result', null],
+    ['undefined result', undefined],
+    ['missing version', { isLatest: true }],
+    ['malformed version', { version: '2.3000.123', isLatest: true }],
+    ['short version', { version: [2, 3000], isLatest: true }],
+    ['long version', { version: [2, 3000, 123, 456], isLatest: true }],
+    ['sparse version', { version: [2, , 123], isLatest: true }],
+    ['zero version value', { version: [2, 3000, 0], isLatest: true }],
+    ['negative version value', { version: [2, -1, 123], isLatest: true }],
+    ['string version value', { version: [2, '3000', 123], isLatest: true }],
+    ['fractional version value', { version: [2, 3000.5, 123], isLatest: true }],
+    ['NaN version value', { version: [2, Number.NaN, 123], isLatest: true }],
+    ['infinite version value', { version: [2, Number.POSITIVE_INFINITY, 123], isLatest: true }],
+    ['unsafe integer version value', { version: [2, Number.MAX_SAFE_INTEGER + 1, 123], isLatest: true }],
+  ];
+
+  for (const [label, result] of malformedResults) {
+    const resolution = await resolveWhatsAppWebVersion({
+      fetchVersion: async () => result,
+      fallbackVersion,
+    });
+    assert.deepEqual(resolution, {
+      version: fallbackVersion,
+      isLatest: false,
+      warning: 'Live version resolver returned no valid latest version',
+    }, label);
+  }
+});
+
+test('resolveWhatsAppWebVersion falls back when the live resolver reports a failure', async () => {
+  const fallbackVersion = [2, 3000, 987654321];
+  const resolution = await resolveWhatsAppWebVersion({
+    fetchVersion: async () => ({
+      version: [2, 3000, 123],
+      isLatest: false,
+      error: { message: 'Live fetch failed' },
+    }),
+    fallbackVersion,
+  });
+  assert.deepEqual(resolution, {
+    version: fallbackVersion,
+    isLatest: false,
+    warning: 'Live fetch failed',
+  });
+});
+
+test('resolveWhatsAppWebVersion falls back on rejection or invalid live versions', async () => {
+  const fallbackVersion = [2, 3000, 987654321];
+  const rejected = await resolveWhatsAppWebVersion({
+    fetchVersion: async () => {
+      throw new Error('Network unavailable');
+    },
+    fallbackVersion,
+  });
+  assert.deepEqual(rejected, {
+    version: fallbackVersion,
+    isLatest: false,
+    warning: 'Network unavailable',
+  });
+
+  const invalid = await resolveWhatsAppWebVersion({
+    fetchVersion: async () => ({ version: undefined, isLatest: true }),
+    fallbackVersion,
+  });
+  assert.deepEqual(invalid, {
+    version: fallbackVersion,
+    isLatest: false,
+    warning: 'Live version resolver returned no valid latest version',
+  });
+});
+
+test('resolveWhatsAppWebVersion rejects an invalid fallback before fetching a live version', async () => {
+  for (const fallbackVersion of [
+    null,
+    [],
+    [2, 3000],
+    [2, 3000, 0],
+    [2, , 123],
+    [2, '3000', 123],
+    [2, Number.NaN, 123],
+  ]) {
+    let fetchCalled = false;
+    await assert.rejects(
+      resolveWhatsAppWebVersion({
+        fetchVersion: async () => {
+          fetchCalled = true;
+          return { version: [2, 3000, 123], isLatest: true };
+        },
+        fallbackVersion,
+      }),
+      /bundled WhatsApp Web version is invalid/,
+    );
+    assert.equal(fetchCalled, false);
+  }
+});
+
+test('resolveWhatsAppWebVersion times out, aborts the request, and returns the valid fallback', async () => {
+  const fallbackVersion = [2, 3000, 987654321];
+  let signal;
+  const resolution = await resolveWhatsAppWebVersion({
+    fetchVersion: ({ signal: requestSignal }) => {
+      signal = requestSignal;
+      return new Promise((_resolve, reject) => {
+        requestSignal.addEventListener('abort', () => reject(new Error('Request aborted')), { once: true });
+      });
+    },
+    fallbackVersion,
+    timeoutMs: 5,
+  });
+
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(resolution, {
+    version: fallbackVersion,
+    isLatest: false,
+    warning: 'Live version resolver timed out after 5ms',
+  });
 });
 
 test('sent-message cache expires entries, cleans stale values, and evicts oldest entries', () => {
@@ -290,6 +423,66 @@ function createFakeSocket({ sendImpl } = {}) {
 async function flushOwnerNotify(manager) {
   if (manager._ownerNotifyPromise) await manager._ownerNotifyPromise;
 }
+
+test('known close codes preserve 515 immediate and 428/408 backoff recovery', async () => {
+  for (const [code, expectedImmediate] of [[515, true], [428, false], [408, false]]) {
+    const manager = createTestManager();
+    const socket = createFakeSocket();
+    manager.socket = socket;
+    manager._setState('open');
+    manager._handleUpdate(socket, {
+      connection: 'close',
+      lastDisconnect: { error: { output: { statusCode: code } } },
+    });
+    assert.equal(manager.state, 'reconnecting');
+    assert.ok(manager.reconnectTimer);
+    const attemptBefore = manager.reconnectAttempt;
+    assert.equal(attemptBefore, 1);
+    await manager.stop();
+  }
+});
+
+test('unknown close code 405 is logged and uses normal backoff without remapping', async () => {
+  const logger = createCapturingLogger();
+  const manager = createTestManager({
+    config: { reconnect: { baseDelayMs: 10, maxDelayMs: 100, maxAttempts: 2, jitter: 0 } },
+    logger,
+  });
+  const socket = createFakeSocket();
+  manager.socket = socket;
+  manager._setState('open');
+  manager._handleUpdate(socket, {
+    connection: 'close',
+    lastDisconnect: { error: { output: { statusCode: 405 }, message: 'unknown method' } },
+  });
+  assert.equal(manager.state, 'reconnecting');
+  assert.ok(manager.reconnectTimer);
+  assert.match(
+    logger.warnings.join('\n'),
+    /raw code 405/,
+  );
+  await manager.stop();
+});
+
+test('stop during startup prevents socket creation', async () => {
+  const manager = createTestManager();
+  manager.stopping = true;
+  await manager.start();
+  assert.equal(manager.state, 'idle');
+  assert.equal(manager.starting, false);
+  assert.equal(manager.socket, null);
+});
+
+test('stop during restart prevents a restarted socket from starting', async () => {
+  const manager = createTestManager();
+  const restart = manager.restart();
+  await manager.stop();
+  await restart;
+  assert.equal(manager.stopping, true);
+  assert.equal(manager.state, 'closed');
+  assert.equal(manager.starting, false);
+  assert.equal(manager.reconnectTimer, null);
+});
 
 test('close event from an obsolete socket cannot dispose the current socket, change state, or schedule a reconnect', async () => {
   const manager = createTestManager();

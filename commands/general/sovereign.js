@@ -2,7 +2,7 @@ import { fullFrame } from '../../lib/formatter.js';
 
 export default {
   name: 'sovereign',
-  aliases: ['owner'],
+  aliases: ['owner', 'sovereign-info'],
   description: 'Acknowledge the Sovereign who owns this vessel.',
   category: 'general',
   usage: 'sovereign',

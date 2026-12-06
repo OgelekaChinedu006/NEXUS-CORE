@@ -2,8 +2,9 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import makeWASocket, {
   Browsers,
+  DEFAULT_CONNECTION_CONFIG,
   DisconnectReason,
-  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
@@ -29,6 +30,77 @@ const CONNECTION_STATES = new Set([
   'conflict',
   'failed',
 ]);
+
+function isValidWhatsAppVersion(version) {
+  return Array.isArray(version)
+    && version.length === 3
+    && [...version].every((part) => Number.isSafeInteger(part) && part > 0);
+}
+
+const WA_VERSION_FETCH_TIMEOUT_MS = 10_000;
+
+export async function resolveWhatsAppWebVersion({
+  fetchVersion = fetchLatestWaWebVersion,
+  fallbackVersion = DEFAULT_CONNECTION_CONFIG.version,
+  timeoutMs = WA_VERSION_FETCH_TIMEOUT_MS,
+} = {}) {
+  if (!isValidWhatsAppVersion(fallbackVersion)) {
+    throw new TypeError('The bundled WhatsApp Web version is invalid.');
+  }
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
+    throw new TypeError('The WhatsApp Web version fetch timeout must be a positive safe integer.');
+  }
+
+  const safeFallbackVersion = [...fallbackVersion];
+  const controller = new AbortController();
+  const timedOut = Symbol('timedOut');
+  let timeout;
+  try {
+    const result = await Promise.race([
+      Promise.resolve().then(() => fetchVersion({ signal: controller.signal })),
+      new Promise((resolve) => {
+        timeout = setTimeout(() => {
+          resolve(timedOut);
+          controller.abort();
+        }, timeoutMs);
+      }),
+    ]);
+
+    if (result === timedOut) {
+      return {
+        version: safeFallbackVersion,
+        isLatest: false,
+        warning: `Live version resolver timed out after ${timeoutMs}ms`,
+      };
+    }
+
+    if (
+      result
+      && typeof result === 'object'
+      && !Array.isArray(result)
+      && result.isLatest === true
+      && isValidWhatsAppVersion(result.version)
+    ) {
+      return { version: [...result.version], isLatest: true };
+    }
+
+    return {
+      version: safeFallbackVersion,
+      isLatest: false,
+      warning: typeof result?.error?.message === 'string' && result.error.message
+        ? result.error.message
+        : 'Live version resolver returned no valid latest version',
+    };
+  } catch (error) {
+    return {
+      version: safeFallbackVersion,
+      isLatest: false,
+      warning: error instanceof Error ? error.message : String(error),
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
 export function resolvePrivateOwnerJid(value) {
   const jid = normalizeJid(value);
@@ -200,6 +272,10 @@ export class ConnectionManager extends EventEmitter {
     this.pairingFailed = false;
     this.reconnectAttempt = 0;
     this.openedAt = null;
+    this.socketGeneration = 0;
+    this.lifecycleGeneration = 0;
+    this.stopPromise = null;
+    this.restartPromise = null;
     this._ownerNotifySentForOpen = false;
     this._ownerNotifyInFlight = false;
     this._ownerNotifyPromise = null;
@@ -242,18 +318,31 @@ export class ConnectionManager extends EventEmitter {
 
   async _connect() {
     if (this.stopping) return;
+    const lifecycleGeneration = this.lifecycleGeneration;
+    const socketGeneration = ++this.socketGeneration;
     this._replaceSocket(null);
     fs.mkdirSync(this.config.sessionDir, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(this.config.sessionDir);
+    if (this.stopping || lifecycleGeneration !== this.lifecycleGeneration) return;
 
-    let version;
-    try {
-      ({ version } = await fetchLatestBaileysVersion());
-    } catch (error) {
-      this.logger.warn(`Could not fetch the latest WA version; using the Baileys default.`);
+    const versionResolution = await resolveWhatsAppWebVersion();
+    const { version } = versionResolution;
+    if (!versionResolution.isLatest) {
+      const reason = /timed out/i.test(versionResolution.warning)
+        ? 'live lookup timed out'
+        : /malformed|no valid/i.test(versionResolution.warning)
+          ? 'live lookup returned malformed data'
+          : 'live lookup rejected';
+      this.logger.warn(
+        `Socket generation ${socketGeneration}: bundled fallback selected ([${version.join(',')}]); ${reason}: ${versionResolution.warning}`,
+      );
+    } else {
+      this.logger.info(
+        `Socket generation ${socketGeneration}: live WA Web version resolved ([${version.join(',')}]).`,
+      );
     }
 
-    if (this.stopping) return;
+    if (this.stopping || lifecycleGeneration !== this.lifecycleGeneration) return;
 
     const socket = makeWASocket({
       version,
@@ -361,6 +450,8 @@ export class ConnectionManager extends EventEmitter {
 
     if (connection === 'close') {
       const code = closeCode(lastDisconnect);
+      const rawError = lastDisconnect?.error?.message;
+      const details = rawError ? `; error=${rawError}` : '';
       this.openedAt = null;
       this._resetOwnerNotifyGate();
       this._disposeSocket();
@@ -396,7 +487,9 @@ export class ConnectionManager extends EventEmitter {
         return;
       }
 
-      this.logger.warn(`Connection closed${code ? ` (code ${code})` : ''}; scheduling recovery.`);
+      this.logger.warn(
+        `Connection closed (raw code ${code ?? 'unknown'}${details}); scheduling recovery.`,
+      );
       this._scheduleReconnect(code === DisconnectReason.restartRequired);
     }
   }
@@ -490,36 +583,54 @@ export class ConnectionManager extends EventEmitter {
   }
 
   async stop() {
-    if (this.stopping) return;
-    this.stopping = true;
-    this.started = false;
-    this._clearTimers();
-    this.sentMessages.clear();
-    this.messageKeys.clear();
-    await this._awaitOwnerNotify();
-    const socket = this.socket;
-    this._disposeSocket();
-    this._endSocket(socket);
-    this._setState('closed');
-    this.logger.info('Connection stopped.');
+    if (this.stopPromise) return this.stopPromise;
+    this.stopPromise = (async () => {
+      this.lifecycleGeneration += 1;
+      this.stopping = true;
+      this.started = false;
+      this._clearTimers();
+      this.sentMessages.clear();
+      this.messageKeys.clear();
+      await this._awaitOwnerNotify();
+      const socket = this.socket;
+      this._disposeSocket();
+      this._endSocket(socket);
+      this._setState('closed');
+      this.logger.info('Connection stopped.');
+    })();
+    try {
+      await this.stopPromise;
+    } finally {
+      this.stopPromise = null;
+    }
   }
 
   async restart() {
-    if (this.starting) return;
-    this.stopping = true;
-    this._clearTimers();
-    await this._awaitOwnerNotify();
-    const socket = this.socket;
-    this._disposeSocket();
-    this._endSocket(socket);
-    this.stopping = false;
-    this.started = false;
-    this.starting = false;
-    this.reconnectAttempt = 0;
-    this.openedAt = null;
-    this._resetOwnerNotifyGate();
-    this._setState('idle');
-    await this.start();
+    if (this.restartPromise) return this.restartPromise;
+    this.restartPromise = (async () => {
+      if (this.stopPromise) await this.stopPromise;
+      const lifecycleGeneration = ++this.lifecycleGeneration;
+      this.stopping = true;
+      this._clearTimers();
+      await this._awaitOwnerNotify();
+      const socket = this.socket;
+      this._disposeSocket();
+      this._endSocket(socket);
+      if (lifecycleGeneration !== this.lifecycleGeneration) return;
+      this.stopping = false;
+      this.started = false;
+      this.starting = false;
+      this.reconnectAttempt = 0;
+      this.openedAt = null;
+      this._resetOwnerNotifyGate();
+      this._setState('idle');
+      await this.start();
+    })();
+    try {
+      await this.restartPromise;
+    } finally {
+      this.restartPromise = null;
+    }
   }
 
   rememberSent(id, message) {

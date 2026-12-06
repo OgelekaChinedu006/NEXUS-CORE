@@ -1,8 +1,9 @@
 import { existsSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fullFrame, menu } from '../../lib/formatter.js';
+import { menu, categoryMenu } from '../../lib/formatter.js';
 import { pick } from '../../lib/helpers.js';
+import { categorySelector, resolveCategoryTrigger } from '../../lib/registry.js';
 
 const CAPTION_LIMIT = 1024;
 const ASSETS_DIR = path.resolve(
@@ -138,28 +139,43 @@ export default {
   permissions: ['public'],
   cooldownMs: 3000,
   async execute(ctx) {
-    const filter = (ctx.args[0] || '').toLowerCase();
+    const filter = resolveCategoryTrigger(ctx.args[0]);
     const categories = ctx.registry.categories();
     const visible = filter
       ? categories.filter(
-          (category) =>
-            category.id === filter ||
-            category.label.toLowerCase() === filter ||
-            category.label.toLowerCase().replace(/\s+/g, '') === filter,
+          (category) => category.id === filter,
         )
       : categories;
 
-    if (filter && visible.length === 0) {
-      await ctx.reply(
-        fullFrame('☠️ UNKNOWN DOMAIN', [
-          `No category named "${filter}" is bound.`,
-          '',
-          'Available domains:',
-          ...categories.map((category) => `▸ ${category.label} — ${ctx.prefix}arise ${category.id}`),
-          '',
-          `> ${ctx.prefix}beg <command> reveals a single curse.`,
-        ]),
-      );
+    if (ctx.args[0] && !filter) {
+      await ctx.reply([
+        '☠️ UNKNOWN DOMAIN',
+        '',
+        `No category named "${ctx.args[0]}" is bound.`,
+        '',
+        'Available domains:',
+        ...categories.map((category) => `▸ ${category.label} — ${ctx.prefix}${categorySelector(category.id)}`),
+      ].join('\n'));
+      return;
+    }
+
+    if (filter && visible.length === 1) {
+      const menuText = categoryMenu({ prefix: ctx.prefix, category: visible[0] });
+      const banner = typeof ctx.replyContent === 'function' ? selectBanner() : null;
+      if (!banner) {
+        await ctx.reply(menuText);
+        return;
+      }
+      if (menuText.length > CAPTION_LIMIT) {
+        await ctx.reply(menuText);
+        return;
+      }
+      try {
+        await ctx.replyContent({ image: { url: banner }, caption: menuText });
+      } catch (error) {
+        ctx.logger?.warn?.(`Shrine banner delivery failed: ${error.message}`);
+        await ctx.reply(menuText);
+      }
       return;
     }
 

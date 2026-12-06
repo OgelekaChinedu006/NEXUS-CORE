@@ -49,24 +49,17 @@ test('menu advertises only supplied categories and the real total', () => {
       },
     ],
   });
-  assert.match(output, /^╭━━『 TEST CORE 』━━╮/);
-  assert.match(output, /◈ VESSEL: TEST CORE/);
-  assert.match(output, /◈ PREFIX: !/);
-  assert.match(output, /◈ VERSION: 1\.0\.0/);
-  assert.match(output, /◈ COMMANDS: 3/);
-  assert.match(output, /┣━━〔 ✦ SHRINE 〕\n┃ ⌁ !shrine\n┃ ⌁ !beg\n/);
-  assert.doesNotMatch(output, /┃\n┣━━〔 ✦/);
-  assert.doesNotMatch(output, /〕\n┃\n┃ ⌁/);
-  assert.match(output, /┃ ✦ Rule\./);
-  assert.match(output, /!beg <command>/);
-  assert.match(output, /╰━━━━━━━━━━━━━━━━━━━━╯/);
-  assert.doesNotMatch(output, /—/);
-  assert.doesNotMatch(output, /details/);
-  assert.doesNotMatch(output, /DOMAIN CONTROL/);
-  assert.ok(output.endsWith(FOOTER));
+  assert.match(output, /^╔═══〔 𖤍 〕/);
+  assert.match(output, /THE IMPERIAL INDEX/);
+  assert.match(output, /TEN DOMAINS/);
+  assert.match(output, /ONE SOVEREIGN/);
+  assert.match(output, /THE SHRINE/);
+  assert.doesNotMatch(output, /DOMAIN CONTROL|THE CHAOS REALM|THE ORACLE SANCTUM|THE RELIC SANCTUM/);
+  assert.doesNotMatch(output, /!shrine/);
+  assert.doesNotMatch(output, /!beg/);
 });
 
-test('menu follows each category heading with commands and no spacer lines', () => {
+test('menu preserves approved category order and excludes unpopulated categories', () => {
   const output = menu({
     prefix: '!',
     version: '1.0.0',
@@ -83,8 +76,8 @@ test('menu follows each category heading with commands and no spacer lines', () 
         ],
       },
       {
-        id: 'admin',
-        label: 'DOMAIN CONTROL',
+        id: 'domain',
+        label: 'DOMAIN',
         commands: [
           { name: 'ascend', description: 'promote' },
           { name: 'territory', description: 'group' },
@@ -93,12 +86,10 @@ test('menu follows each category heading with commands and no spacer lines', () 
       },
     ],
   });
-  assert.match(
-    output,
-    /┣━━〔 ✦ SHRINE 〕\n┃ ⌁ !arise\n┃ ⌁ !beg\n┣━━〔 ✦ DOMAIN CONTROL 〕\n┃ ⌁ !ascend\n┃ ⌁ !territory\n┃ ⌁ !vessel\n/,
-  );
-  assert.doesNotMatch(output, /┃\n┣━━〔 ✦/);
-  assert.doesNotMatch(output, /〕\n┃\n┃ ⌁/);
+  assert.ok(output.indexOf('╔══〔 THE SHRINE 〕') < output.indexOf('╔══〔 DOMAIN 〕'));
+  assert.doesNotMatch(output, /ECONOMY/);
+  assert.doesNotMatch(output, /UTILITIES/);
+  assert.doesNotMatch(output, /!arise/);
 });
 
 test('renderTemplate replaces every known token and leaves unknown tokens alone', () => {

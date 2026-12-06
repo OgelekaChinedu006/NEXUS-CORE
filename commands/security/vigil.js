@@ -5,7 +5,7 @@ import { describeProfanitySetting, resolveProfanitySetting } from '../../lib/pro
 
 export default {
   name: 'vigil',
-  aliases: ['security'],
+  aliases: ['security', 'security-status'],
   description: 'Survey every active ward and warning in the domain.',
   category: 'security',
   usage: 'vigil',

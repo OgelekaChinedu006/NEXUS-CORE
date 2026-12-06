@@ -145,7 +145,7 @@ function makeService(tempRoot, overrides = {}) {
   );
 }
 
-test('registry exposes resonate and soundsticker in RELICS & MEDIA', async () => {
+test('registry exposes resonate and soundsticker in THE RELIC', async () => {
   const registry = await loadCommands(path.join(ROOT, 'commands'), createLogger({ level: 'silent' }));
   const command = registry.get('resonate');
   assert.ok(command);
@@ -153,7 +153,7 @@ test('registry exposes resonate and soundsticker in RELICS & MEDIA', async () =>
   assert.equal(command.category, 'media');
   assert.deepEqual(command.aliases, ['soundsticker']);
   assert.equal(command.usage, 'Reply to a video with !resonate');
-  assert.equal(registry.categories().find(({ id }) => id === 'media').label, 'RELICS & MEDIA');
+  assert.equal(registry.categories().find(({ id }) => id === 'media').label, 'THE RELIC');
 });
 
 test('quoted video extraction accepts the verified video payload and common wrappers only', () => {
