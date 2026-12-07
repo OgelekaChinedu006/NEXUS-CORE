@@ -12,7 +12,7 @@ import {
   resolvePrivateOwnerJid,
   resolveWhatsAppWebVersion,
 } from '../connection/connection.js';
-import { createShutdownOnce } from '../index.js';
+import { createShutdownOnce, runShutdownOperations } from '../index.js';
 import { createLogger } from '../lib/logger.js';
 
 test('computeBackoff grows exponentially and respects the ceiling', () => {
@@ -29,6 +29,10 @@ test('computeBackoff applies bounded jitter around the exponential value', () =>
   assert.equal(computeBackoff(2, { ...base, random: () => 0 }), 1600);
   assert.equal(computeBackoff(2, { ...base, random: () => 1 }), 2400);
   assert.equal(computeBackoff(2, { ...base, random: () => 0.5 }), 2000);
+  assert.equal(
+    computeBackoff(7, { ...base, random: () => 1 }),
+    base.maxDelayMs,
+  );
 });
 
 test('computeBackoff normalizes invalid attempts and never returns a negative delay', () => {
@@ -112,6 +116,32 @@ test('resolveWhatsAppWebVersion falls back to the latest Baileys version', async
   });
 });
 
+test('resolveWhatsAppWebVersion parses the live Baileys fallback source', async () => {
+  const originalFetch = globalThis.fetch;
+  const fallbackVersion = [2, 3000, 987654321];
+  let requestOptions;
+  globalThis.fetch = async (_url, options) => {
+    requestOptions = options;
+    return {
+      ok: true,
+      statusText: 'OK',
+      text: async () => `export const defaults = {};\nconst version = [${fallbackVersion.join(', ')}];`,
+    };
+  };
+
+  try {
+    const resolution = await resolveWhatsAppWebVersion({
+      fetchVersion: async () => { throw new Error('Live version lookup failed'); },
+      timeoutMs: 100,
+    });
+    assert.deepEqual(resolution.version, fallbackVersion);
+    assert.equal(resolution.source, 'baileys');
+    assert.ok(requestOptions.signal instanceof AbortSignal);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('resolveWhatsAppWebVersion ignores invalid persisted versions', async () => {
   const fallbackVersion = [2, 3000, 987654321];
   const resolution = await resolveWhatsAppWebVersion({
@@ -147,6 +177,36 @@ test('resolveWhatsAppWebVersion times out, aborts the request, and uses last-kno
     source: 'last-known-good',
     warning: 'Version lookup timed out after 5ms',
   });
+});
+
+test('Baileys fallback fetch is aborted when its lookup times out', async () => {
+  const originalFetch = globalThis.fetch;
+  let requestSignal;
+  let requestActive = false;
+  globalThis.fetch = (_url, { signal }) => {
+    requestSignal = signal;
+    requestActive = true;
+    return new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => {
+        requestActive = false;
+        reject(new Error('Request aborted'));
+      }, { once: true });
+    });
+  };
+
+  try {
+    await assert.rejects(
+      resolveWhatsAppWebVersion({
+        fetchVersion: async () => { throw new Error('Live lookup failed'); },
+        timeoutMs: 5,
+      }),
+      /Version lookup timed out after 5ms/,
+    );
+    assert.equal(requestSignal.aborted, true);
+    assert.equal(requestActive, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('resolveWhatsAppWebVersion fails explicitly when no usable version is available', async () => {
@@ -206,11 +266,62 @@ test('ConnectionManager starts idle and stop is idempotent', async () => {
 test('ConnectionManager retains and retrieves sent messages for Baileys resends', async () => {
   const manager = createTestManager();
   const message = { stickerMessage: { fileSha256: Buffer.alloc(32, 1) } };
-  assert.equal(manager.rememberSent('sticker-id', message), true);
-  assert.equal(manager.getMessage({ id: 'sticker-id' }), message);
-  assert.equal(manager.getMessage({ id: 'unknown' }), undefined);
+  const key = { id: 'sticker-id', remoteJid: OWNER, fromMe: true };
+  assert.equal(manager.rememberSent(key.id, message, key), true);
+  assert.equal(manager.getMessage(key), message);
+  assert.equal(manager.getMessage({ id: 'unknown', remoteJid: OWNER, fromMe: true }), undefined);
+  assert.equal(manager.getMessage({ id: key.id }), undefined);
   await manager.stop();
-  assert.equal(manager.getMessage({ id: 'sticker-id' }), undefined);
+  assert.equal(manager.getMessage(key), undefined);
+});
+
+test('sent-message cache scopes collisions by chat and accepts group retry requesters', async () => {
+  const manager = createTestManager();
+  const firstPrivate = { id: 'collision', remoteJid: OWNER, fromMe: true };
+  const secondPrivate = { id: 'collision', remoteJid: '2349159530798@s.whatsapp.net', fromMe: true };
+  const firstGroup = { id: 'collision', remoteJid: GROUP, fromMe: true, participant: BOT };
+  const secondGroupRequester = {
+    id: 'collision',
+    remoteJid: GROUP,
+    fromMe: true,
+    participant: 'member@s.whatsapp.net',
+  };
+  const messages = [
+    { conversation: 'owner' },
+    { conversation: 'another chat' },
+    { conversation: 'bot group message' },
+  ];
+
+  for (const [key, message] of [
+    [firstPrivate, messages[0]],
+    [secondPrivate, messages[1]],
+    [firstGroup, messages[2]],
+  ]) {
+    assert.equal(manager.rememberSent(key.id, message, key), true);
+  }
+
+  for (const [key, message] of [
+    [firstPrivate, messages[0]],
+    [secondPrivate, messages[1]],
+    [firstGroup, messages[2]],
+  ]) {
+    assert.deepEqual(manager.getMessage(key), message);
+  }
+  assert.deepEqual(manager.getMessage(secondGroupRequester), messages[2]);
+  assert.equal(
+    manager.getMessage({ id: 'collision', remoteJid: GROUP, fromMe: true }),
+    messages[2],
+  );
+  assert.equal(
+    manager.getMessage({ id: 'collision', remoteJid: OWNER }),
+    undefined,
+  );
+  assert.equal(
+    manager.getMessage({ id: 'collision', remoteJid: OWNER, fromMe: false }),
+    undefined,
+  );
+  assert.equal(manager.getMessage({ id: 'collision', fromMe: true }), undefined);
+  await manager.stop();
 });
 
 test('ConnectionManager caches normal sent messages across socket replacement with bounded eviction', async () => {
@@ -229,19 +340,29 @@ test('ConnectionManager caches normal sent messages across socket replacement wi
   manager._replaceSocket(firstSocket);
   const firstContent = { conversation: 'first message' };
   await firstSocket.sendMessage(OWNER, firstContent);
-  assert.deepEqual(manager.getMessage({ id: 'resend-1' }), firstContent);
+  assert.deepEqual(
+    manager.getMessage({ id: 'resend-1', remoteJid: OWNER, fromMe: true }),
+    firstContent,
+  );
 
   const secondSocket = makeSendingSocket();
+  secondSocket.user = { id: BOT };
   manager._trackSocketMessageKeys(secondSocket);
   manager._replaceSocket(secondSocket);
-  assert.deepEqual(manager.getMessage({ id: 'resend-1' }), firstContent);
+  assert.deepEqual(
+    manager.getMessage({ id: 'resend-1', remoteJid: OWNER, fromMe: true }),
+    firstContent,
+  );
   const secondContent = { imageMessage: { caption: 'second message' } };
   await secondSocket.sendMessage(OWNER, secondContent);
   await secondSocket.sendMessage(OWNER, { conversation: 'third message' });
   assert.equal(manager.sentMessages.size, 2);
-  assert.equal(manager.getMessage({ id: 'resend-1' }), undefined);
+  assert.equal(
+    manager.getMessage({ id: 'resend-1', remoteJid: OWNER, fromMe: true }),
+    undefined,
+  );
   assert.deepEqual(
-    manager.getMessage({ id: 'resend-2' }),
+    manager.getMessage({ id: 'resend-2', remoteJid: OWNER, fromMe: true }),
     secondContent,
   );
   const missingIdSocket = createFakeSocket({
@@ -275,15 +396,22 @@ test('ConnectionManager caches relayed protocol messages for resend requests', a
     },
   };
 
+  firstSocket.user = { id: BOT };
   assert.equal(
     await firstSocket.relayMessage(GROUP, message, { messageId: 'relay-message-id' }),
     'relay-result',
   );
   assert.equal(relayCalls.length, 1);
   const nextSocket = createFakeSocket();
+  nextSocket.user = { id: BOT };
   manager._trackSocketMessageKeys(nextSocket);
   manager._replaceSocket(nextSocket);
-  assert.deepEqual(manager.getMessage({ id: 'relay-message-id' }), message);
+  assert.deepEqual(manager.getMessage({
+    id: 'relay-message-id',
+    remoteJid: GROUP,
+    fromMe: true,
+    participant: BOT,
+  }), message);
   await manager.stop();
 });
 
@@ -342,6 +470,55 @@ test('createShutdownOnce shares one graceful shutdown across repeated requests',
   await first;
   assert.equal(calls, 1);
   assert.match(logger.warnings.join('\n'), /already in progress/);
+});
+
+test('shutdown attempts every cleanup and releases the lock after failures', async () => {
+  const logger = createCapturingLogger();
+  const calls = [];
+  await runShutdownOperations({
+    signal: 'SIGTERM',
+    exitCode: 1,
+    handler: {
+      shutdown() {
+        calls.push('handler');
+        throw new Error('handler failure');
+      },
+    },
+    soundSticker: {
+      async dispose() {
+        calls.push('sound-sticker');
+        throw new Error('service failure');
+      },
+    },
+    connection: {
+      async stop() {
+        calls.push('connection');
+      },
+    },
+    closeDatabase() {
+      calls.push('database');
+      throw new Error('database failure');
+    },
+    releaseLock() {
+      calls.push('lock');
+    },
+    logger,
+    exit(code) {
+      calls.push(`exit:${code}`);
+    },
+  });
+
+  assert.deepEqual(calls, [
+    'handler',
+    'sound-sticker',
+    'connection',
+    'database',
+    'lock',
+    'exit:1',
+  ]);
+  assert.match(logger.errors.join('\n'), /Handler shutdown failed/);
+  assert.match(logger.errors.join('\n'), /Sound sticker shutdown failed/);
+  assert.match(logger.errors.join('\n'), /Database close failed/);
 });
 
 test('ConnectionManager caches exact inbound and outbound message keys for quote reconstruction', async () => {
@@ -578,18 +755,21 @@ test('unknown close code 405 is logged and uses normal backoff without remapping
   });
   const socket = createFakeSocket();
   manager.socket = socket;
+  manager.socketVersion = [2, 3000, 1234567890];
   manager._setState('open');
-  manager._handleUpdate(socket, {
-    connection: 'close',
-    lastDisconnect: { error: { output: { statusCode: 405 }, message: 'unknown method' } },
-  });
-  assert.equal(manager.state, 'reconnecting');
-  assert.ok(manager.reconnectTimer);
-  assert.match(
-    logger.warnings.join('\n'),
-    /raw code 405/,
-  );
-  await manager.stop();
+  try {
+    manager._handleUpdate(socket, {
+      connection: 'close',
+      lastDisconnect: { error: { output: { statusCode: 405 }, message: 'unknown method' } },
+    });
+    assert.equal(manager.state, 'reconnecting');
+    assert.ok(manager.reconnectTimer);
+    const warning = logger.warnings.join('\n');
+    assert.match(warning, /raw code 405/);
+    assert.match(warning, /WA Web version \[2,3000,1234567890\]/);
+  } finally {
+    await manager.stop();
+  }
 });
 
 test('stop during startup prevents socket creation', async () => {

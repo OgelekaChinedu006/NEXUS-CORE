@@ -37,6 +37,39 @@ export function createShutdownOnce(run, logger) {
   };
 }
 
+export async function runShutdownOperations({
+  signal,
+  exitCode = 0,
+  handler,
+  soundSticker,
+  connection,
+  closeDatabase,
+  releaseLock,
+  logger,
+  exit = process.exit,
+} = {}) {
+  logger.info(`${signal} received; releasing the vessel gracefully.`);
+  const attempt = async (label, operation) => {
+    try {
+      await operation();
+    } catch (error) {
+      logger.error(
+        `${label} failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  };
+
+  try {
+    await attempt('Handler shutdown', () => handler?.shutdown());
+    await attempt('Sound sticker shutdown', () => soundSticker?.dispose());
+    await attempt('Connection shutdown', () => connection?.stop());
+  } finally {
+    await attempt('Database close', () => closeDatabase?.());
+    await attempt('Instance lock release', () => releaseLock?.());
+    exit(exitCode);
+  }
+}
+
 async function main() {
   loadEnv();
   const config = createConfig(process.env);
@@ -51,24 +84,16 @@ async function main() {
   let connection = null;
   let services = null;
 
-  const shutdown = createShutdownOnce(async (signal, exitCode = 0) => {
-    logger.info(`${signal} received; releasing the vessel gracefully.`);
-    try {
-      handler?.shutdown();
-      await services?.soundSticker?.dispose();
-      if (connection) await connection.stop();
-    } catch (error) {
-      logger.error(`Shutdown error: ${error.message}`);
-    } finally {
-      try {
-        db?.close();
-      } catch (error) {
-        logger.error(`Database close error: ${error.message}`);
-      }
-      lock.release();
-      process.exit(exitCode);
-    }
-  }, logger);
+  const shutdown = createShutdownOnce((signal, exitCode = 0) => runShutdownOperations({
+    signal,
+    exitCode,
+    handler,
+    soundSticker: services?.soundSticker,
+    connection,
+    closeDatabase: () => db?.close(),
+    releaseLock: () => lock.release(),
+    logger,
+  }), logger);
 
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));

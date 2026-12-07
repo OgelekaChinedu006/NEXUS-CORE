@@ -592,7 +592,7 @@ export class SoundStickerService {
       const verify = this.dependencies.encodeAndVerifySoundSticker || encodeAndVerifySoundSticker;
       verify(message.message, sticker.fileSha256);
 
-      rememberSent(message.key.id, message.message);
+      rememberSent(message.key.id, message.message, message.key);
       relayStarted = true;
       await withTimeout(
         socket.relayMessage(chatJid, message.message, { messageId: message.key.id }),

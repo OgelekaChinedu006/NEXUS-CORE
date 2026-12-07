@@ -1403,9 +1403,11 @@ class MessageHandler {
       for (const participant of participants) {
         const target = participantJid(participant);
         if (!target) continue;
-        this.joinTracker.record(groupJid, participantIdentities(participant));
+        const identities = participantIdentities(participant);
+        this.joinTracker.record(groupJid, identities);
 
-        if (this.db.isBannedFromGroup(groupJid, target) && isBotAdmin(groupMeta, botJid)) {
+        const isBanned = identities.some((identity) => this.db.isBannedFromGroup(groupJid, identity));
+        if (isBanned && isBotAdmin(groupMeta, botJid)) {
           try {
             await socket.groupParticipantsUpdate(groupJid, [target], 'remove');
             this.db.logModeration(groupJid, 'exile-enforced', target, botJid, 'Banned soul tried to re-enter');

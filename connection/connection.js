@@ -5,7 +5,6 @@ import makeWASocket, {
   Browsers,
   DEFAULT_CONNECTION_CONFIG,
   DisconnectReason,
-  fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
@@ -41,10 +40,12 @@ function isValidWhatsAppVersion(version) {
 
 const WA_VERSION_FETCH_TIMEOUT_MS = 10_000;
 const LAST_KNOWN_GOOD_VERSION_FILE = 'wa-web-version.json';
+const BAILEYS_VERSION_SOURCE_URL =
+  'https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/src/Defaults/index.ts';
 
 export async function resolveWhatsAppWebVersion({
   fetchVersion = fetchLatestWaWebVersion,
-  fetchBaileysVersion = fetchLatestBaileysVersion,
+  fetchBaileysVersion = fetchLatestBaileysVersionAbortable,
   persistedVersion = null,
   timeoutMs = WA_VERSION_FETCH_TIMEOUT_MS,
 } = {}) {
@@ -82,6 +83,35 @@ export async function resolveWhatsAppWebVersion({
   throw new Error(
     `No usable WhatsApp Web version is available. Live lookup: ${liveWarning}; Baileys fallback: ${baileysWarning}.`,
   );
+}
+
+async function fetchLatestBaileysVersionAbortable({ signal } = {}) {
+  try {
+    const response = await fetch(BAILEYS_VERSION_SOURCE_URL, {
+      method: 'GET',
+      signal,
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to fetch latest Baileys version: ${response.statusText}`);
+    }
+
+    const text = await response.text();
+    const versionMatch = text.match(/const version = \[(\d+),\s*(\d+),\s*(\d+)\]/);
+    if (!versionMatch) {
+      throw new Error('Could not parse version from Defaults/index.ts');
+    }
+
+    return {
+      version: versionMatch.slice(1).map(Number),
+      isLatest: true,
+    };
+  } catch (error) {
+    return {
+      version: [...DEFAULT_CONNECTION_CONFIG.version],
+      isLatest: false,
+      error,
+    };
+  }
 }
 
 function isLatestVersionResult(result) {
@@ -234,7 +264,7 @@ export function computeBackoff(attempt, {
   const exponential = Math.min(maxDelayMs, baseDelayMs * 2 ** (safeAttempt - 1));
   const spread = exponential * Math.max(0, Math.min(1, jitter));
   const value = exponential - spread + random() * spread * 2;
-  return Math.max(0, Math.round(value));
+  return Math.min(maxDelayMs, Math.max(0, Math.round(value)));
 }
 
 function closeCode(lastDisconnect) {
@@ -256,6 +286,13 @@ function messageKeyCacheId(key, participant = key?.participant) {
       : null;
   }
   return JSON.stringify([remoteJid, key.id]);
+}
+
+function sentMessageCacheId(key) {
+  const remoteJid = normalizeJid(key?.remoteJid);
+  if (!key?.id || !remoteJid || typeof key.fromMe !== 'boolean') return null;
+  // RC14 uses a group retry's participant field for the retry requester.
+  return JSON.stringify([remoteJid, key.fromMe, key.id]);
 }
 
 export function createSentMessageCache({
@@ -524,6 +561,9 @@ export class ConnectionManager extends EventEmitter {
       const code = closeCode(lastDisconnect);
       const rawError = lastDisconnect?.error?.message;
       const details = rawError ? `; error=${rawError}` : '';
+      const attemptedVersion = this.socketVersion
+        ? `[${this.socketVersion.join(',')}]`
+        : 'unknown';
       this.openedAt = null;
       this._resetOwnerNotifyGate();
       this._disposeSocket();
@@ -534,21 +574,27 @@ export class ConnectionManager extends EventEmitter {
 
       if (code === DisconnectReason.loggedOut) {
         this._setState('logged_out');
-        this.logger.error('WhatsApp session logged out. Manual reauthentication is required; no reconnect will be attempted.');
+        this.logger.error(
+          `WhatsApp session logged out while using WA Web version ${attemptedVersion}. Manual reauthentication is required; no reconnect will be attempted.`,
+        );
         this.emit('logged-out', { code });
         return;
       }
 
       if (code === DisconnectReason.forbidden) {
         this._setState('failed');
-        this.logger.error('WhatsApp rejected this session (403). No reconnect loop will be started.');
+        this.logger.error(
+          `WhatsApp rejected this session (403) while using WA Web version ${attemptedVersion}. No reconnect loop will be started.`,
+        );
         this.emit('failed', { code, permanent: true });
         return;
       }
 
       if (code === DisconnectReason.connectionReplaced) {
         this._setState('conflict');
-        this.logger.error('Connection replaced by another session. This socket will stay closed to prevent duplicates.');
+        this.logger.error(
+          `Connection replaced by another session while using WA Web version ${attemptedVersion}. This socket will stay closed to prevent duplicates.`,
+        );
         this.emit('conflict', { code });
         return;
       }
@@ -560,7 +606,7 @@ export class ConnectionManager extends EventEmitter {
       }
 
       this.logger.warn(
-        `Socket generation ${this.socketGeneration} closed (raw code ${code ?? 'unknown'}${details}); scheduling recovery.`,
+        `Socket generation ${this.socketGeneration} closed (raw code ${code ?? 'unknown'}${details}; WA Web version ${attemptedVersion}); scheduling recovery.`,
       );
       this._scheduleReconnect(code === DisconnectReason.restartRequired);
     }
@@ -725,12 +771,18 @@ export class ConnectionManager extends EventEmitter {
     }
   }
 
-  rememberSent(id, message) {
-    return this.sentMessages.set(id, message);
+  rememberSent(id, message, key) {
+    const cacheId = sentMessageCacheId(key && { ...key, id });
+    if (!cacheId) {
+      this.logger.debug('Skipped sent-message caching because the message key is incomplete.');
+      return false;
+    }
+    return this.sentMessages.set(cacheId, message);
   }
 
   getMessage(key) {
-    const message = this.sentMessages.get(key?.id);
+    const cacheId = sentMessageCacheId(key);
+    const message = cacheId ? this.sentMessages.get(cacheId) : undefined;
     if (!message && key?.id) {
       this.logger.debug(`Message resend cache miss for message ${key.id}.`);
     }
@@ -760,7 +812,9 @@ export class ConnectionManager extends EventEmitter {
             participant: key?.participant || (key?.fromMe === true ? socket.user?.id : undefined),
             socket,
           });
-          if (key?.id && sent?.message) this.rememberSent(key.id, sent.message);
+          if (key?.id && sent?.message) {
+            this.rememberSent(key.id, sent.message, key);
+          }
         }
         return sent;
       };
@@ -771,7 +825,11 @@ export class ConnectionManager extends EventEmitter {
       socket.relayMessage = async (jid, message, options) => {
         const result = await relayMessage(jid, message, options);
         if (this.socket === socket && options?.messageId && message) {
-          this.rememberSent(options.messageId, message);
+          this.rememberSent(options.messageId, message, {
+            id: options.messageId,
+            remoteJid: jid,
+            fromMe: true,
+          });
         }
         return result;
       };

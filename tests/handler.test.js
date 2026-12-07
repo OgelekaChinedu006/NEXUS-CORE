@@ -1213,6 +1213,55 @@ test('restricted modes do not block group participant lifecycle events', async (
   assert.match(socket.sent[0].content.text, /@111 entered Test Domain\./);
 });
 
+test('group participant bans match every reported identity alias and remove the primary JID', async (t) => {
+  const cases = [
+    {
+      banned: '444444444444444@s.whatsapp.net',
+      participant: { id: '444444444444444@s.whatsapp.net' },
+      expectedRemoval: '444444444444444@s.whatsapp.net',
+    },
+    {
+      banned: '666666666666666@s.whatsapp.net',
+      participant: {
+        id: '555555555555555@lid',
+        phoneNumber: '666666666666666@s.whatsapp.net',
+      },
+      expectedRemoval: '555555555555555@lid',
+    },
+    {
+      banned: '888888888888888@lid',
+      participant: {
+        id: '777777777777777@s.whatsapp.net',
+        lid: '888888888888888@lid',
+      },
+      expectedRemoval: '777777777777777@s.whatsapp.net',
+    },
+    {
+      banned: '333333333333333@s.whatsapp.net',
+      participant: {
+        id: '999999999999999@s.whatsapp.net',
+        phoneNumber: '101010101010101@s.whatsapp.net',
+      },
+      expectedRemoval: null,
+    },
+  ];
+
+  for (const { banned, participant, expectedRemoval } of cases) {
+    const { db, socket, handler } = createHarness(t, { groupMeta: makeGroupMeta(true) });
+    db.banFromGroup(GROUP, banned, 'test', OWNER);
+    await handler.handleParticipants(socket, {
+      id: GROUP,
+      participants: [participant],
+      action: 'add',
+    });
+    assert.deepEqual(
+      socket.removed,
+      expectedRemoval ? [expectedRemoval] : [],
+      `ban lookup for ${banned}`,
+    );
+  }
+});
+
 test('non-owners cannot bind, unbind or list sudo users', async (t) => {
   const bound = [];
   const bind = makeCommand({

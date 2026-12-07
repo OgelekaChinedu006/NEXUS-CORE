@@ -21,7 +21,7 @@ export default {
       chatJid: ctx.chatJid,
       quoted: ctx.quoted,
       commandMessage: ctx.message,
-      rememberSent: (id, message) => ctx.connection.rememberSent(id, message),
+      rememberSent: (id, message, key) => ctx.connection.rememberSent(id, message, key),
     });
   },
 };
