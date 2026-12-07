@@ -975,6 +975,186 @@ test('COVENANT permits the owner and sudo users and silently ignores ordinary us
   assert.equal(executed, 2);
 });
 
+test('owner DM using the normal phone-number JID keeps owner permissions', async (t) => {
+  const ownerPhone = '2349159530797@s.whatsapp.net';
+  let executed = 0;
+  const command = makeCommand({
+    permissions: ['owner'],
+    async execute() {
+      executed += 1;
+    },
+  });
+  const { handler, socket } = createHarness(t, {
+    commands: [command],
+    config: { ownerJid: ownerPhone },
+    accessMode: 'covenant',
+  });
+
+  await handler.processMessage(socket, makeMessage({
+    id: 'OWNER-PHONE-DM',
+    chat: ownerPhone,
+    text: '!echo hello',
+  }));
+  assert.equal(executed, 1);
+});
+
+test('owner DM using a LID and remoteJidAlt resolves permission without duplicate users', async (t) => {
+  const ownerPhone = '2349159530797@s.whatsapp.net';
+  let executed = 0;
+  const command = makeCommand({
+    permissions: ['owner'],
+    async execute() {
+      executed += 1;
+    },
+  });
+  const { db, handler, socket } = createHarness(t, {
+    commands: [command],
+    config: { ownerJid: ownerPhone },
+    accessMode: 'covenant',
+  });
+  const ownerLid = '555555555555555@lid';
+
+  await handler.processMessage(socket, {
+    key: {
+      id: 'OWNER-LID-DM',
+      remoteJid: ownerLid,
+      remoteJidAlt: ownerPhone,
+      fromMe: false,
+    },
+    message: { conversation: '!echo hello' },
+  });
+
+  assert.equal(executed, 1);
+  assert.ok(db.getUser(ownerLid));
+  assert.equal(db.getUser(ownerPhone), null);
+});
+
+test('operator DM using a LID resolves operator command permission', async (t) => {
+  const operatorPhone = '2348033300333@s.whatsapp.net';
+  let executed = 0;
+  const command = makeCommand({
+    permissions: ['sudo'],
+    async execute() {
+      executed += 1;
+    },
+  });
+  const { db, handler, socket } = createHarness(t, {
+    commands: [command],
+    accessMode: 'covenant',
+  });
+  const operatorLid = '666666666666666@lid';
+  db.addOperator(operatorPhone, OWNER);
+
+  await handler.processMessage(socket, {
+    key: {
+      id: 'OPERATOR-LID-DM',
+      remoteJid: operatorLid,
+      remoteJidAlt: operatorPhone,
+      fromMe: false,
+    },
+    message: { conversation: '!echo hello' },
+  });
+
+  assert.equal(executed, 1);
+  assert.ok(db.getUser(operatorLid));
+  assert.equal(db.getUser(operatorPhone), null);
+});
+
+test('group participantAlt resolves admin permissions from group metadata', async (t) => {
+  let executed = 0;
+  const command = makeCommand({
+    permissions: ['admin'],
+    async execute() {
+      executed += 1;
+    },
+  });
+  const { handler, socket } = createHarness(t, {
+    commands: [command],
+    groupMeta: makeGroupMeta(),
+  });
+
+  await handler.processMessage(socket, {
+    key: {
+      id: 'GROUP-ADMIN-ALT',
+      remoteJid: GROUP,
+      participant: 'admin-account@lid',
+      participantAlt: ADMIN,
+      fromMe: false,
+    },
+    message: { conversation: '!echo hello' },
+  });
+
+  assert.equal(executed, 1);
+});
+
+test('ban checks recognize DM and group identities through message aliases', async (t) => {
+  let dmExecuted = 0;
+  const dmCommand = makeCommand({
+    async execute() {
+      dmExecuted += 1;
+    },
+  });
+  const dm = createHarness(t, { commands: [dmCommand] });
+  const bannedLid = '777777777777777@lid';
+  dm.db.banGlobal(SUDO, 'test', OWNER);
+
+  await dm.handler.processMessage(dm.socket, {
+    key: {
+      id: 'GLOBAL-BAN-ALT',
+      remoteJid: bannedLid,
+      remoteJidAlt: SUDO,
+      fromMe: false,
+    },
+    message: { conversation: '!echo hello' },
+  });
+  assert.equal(dmExecuted, 0);
+  assert.equal(dm.db.getUser(bannedLid), null);
+
+  let groupExecuted = 0;
+  const groupCommand = makeCommand({
+    async execute() {
+      groupExecuted += 1;
+    },
+  });
+  const group = createHarness(t, {
+    commands: [groupCommand],
+    groupMeta: makeGroupMeta(true),
+  });
+  const groupLid = '888888888888888@lid';
+  group.db.banFromGroup(GROUP, MEMBER, 'test', OWNER);
+
+  await group.handler.processMessage(group.socket, {
+    key: {
+      id: 'GROUP-BAN-ALT',
+      remoteJid: GROUP,
+      participant: groupLid,
+      participantAlt: MEMBER,
+      fromMe: false,
+    },
+    message: { conversation: '!echo hello' },
+  });
+  assert.equal(groupExecuted, 0);
+  assert.deepEqual(group.socket.removed, [groupLid]);
+});
+
+test('group metadata failures log the operation and remain fail-closed', async (t) => {
+  const { handler, socket } = createHarness(t);
+  const diagnostics = [];
+  handler.logger = {
+    debug: (message) => diagnostics.push(message),
+  };
+  socket.groupMetadata = async () => {
+    throw new Error('SENSITIVE_METADATA_ERROR');
+  };
+
+  assert.equal(await handler.getGroupMetadata(socket, GROUP, {
+    operation: 'message authorization',
+  }), null);
+  assert.match(diagnostics[0], /message authorization/);
+  assert.match(diagnostics[0], /existing stale-cache policy applies/);
+  assert.doesNotMatch(diagnostics[0], /SENSITIVE_METADATA_ERROR/);
+});
+
 test('AWAKEN permits public access subject to existing command permissions', async (t) => {
   let executed = false;
   const command = makeCommand({

@@ -25,6 +25,18 @@ function warnOwnerJid(logger, env) {
   logger.warn(hints[inspection.reason] || 'OWNER_JID is invalid. Owner-only commands will remain sealed.');
 }
 
+export function createShutdownOnce(run, logger) {
+  let shutdownPromise = null;
+  return (...args) => {
+    if (shutdownPromise) {
+      logger.warn('Shutdown already in progress.');
+      return shutdownPromise;
+    }
+    shutdownPromise = Promise.resolve().then(() => run(...args));
+    return shutdownPromise;
+  };
+}
+
 async function main() {
   loadEnv();
   const config = createConfig(process.env);
@@ -38,14 +50,8 @@ async function main() {
   let handler = null;
   let connection = null;
   let services = null;
-  let shuttingDown = false;
 
-  const shutdown = async (signal, exitCode = 0) => {
-    if (shuttingDown) {
-      logger.warn('Forced shutdown requested.');
-      process.exit(1);
-    }
-    shuttingDown = true;
+  const shutdown = createShutdownOnce(async (signal, exitCode = 0) => {
     logger.info(`${signal} received; releasing the vessel gracefully.`);
     try {
       handler?.shutdown();
@@ -62,7 +68,7 @@ async function main() {
       lock.release();
       process.exit(exitCode);
     }
-  };
+  }, logger);
 
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));

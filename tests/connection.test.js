@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   computeBackoff,
   ConnectionManager,
@@ -9,6 +12,7 @@ import {
   resolvePrivateOwnerJid,
   resolveWhatsAppWebVersion,
 } from '../connection/connection.js';
+import { createShutdownOnce } from '../index.js';
 import { createLogger } from '../lib/logger.js';
 
 test('computeBackoff grows exponentially and respects the ceiling', () => {
@@ -38,11 +42,14 @@ test('resolveWhatsAppWebVersion uses a valid live WhatsApp Web version', async (
   const liveVersion = [2, 3000, 1234567890];
   const resolution = await resolveWhatsAppWebVersion({
     fetchVersion: async () => ({ version: liveVersion, isLatest: true }),
+    fetchBaileysVersion: async () => {
+      throw new Error('Baileys fallback must not be used');
+    },
   });
-  assert.deepEqual(resolution, { version: liveVersion, isLatest: true });
+  assert.deepEqual(resolution, { version: liveVersion, isLatest: true, source: 'live' });
 });
 
-test('resolveWhatsAppWebVersion requires an exact true flag and a well-formed result', async () => {
+test('resolveWhatsAppWebVersion rejects malformed live results', async () => {
   const fallbackVersion = [2, 3000, 987654321];
   const malformedResults = [
     ['string isLatest', { version: [2, 3000, 123], isLatest: 'true' }],
@@ -67,85 +74,57 @@ test('resolveWhatsAppWebVersion requires an exact true flag and a well-formed re
   for (const [label, result] of malformedResults) {
     const resolution = await resolveWhatsAppWebVersion({
       fetchVersion: async () => result,
-      fallbackVersion,
+      fetchBaileysVersion: async () => ({ version: fallbackVersion, isLatest: true }),
     });
-    assert.deepEqual(resolution, {
-      version: fallbackVersion,
-      isLatest: false,
-      warning: 'Live version resolver returned no valid latest version',
-    }, label);
+    assert.equal(resolution.source, 'baileys', label);
+    assert.deepEqual(resolution.version, fallbackVersion, label);
   }
 });
 
-test('resolveWhatsAppWebVersion falls back when the live resolver reports a failure', async () => {
-  const fallbackVersion = [2, 3000, 987654321];
+test('resolveWhatsAppWebVersion uses a valid persisted version after live lookup fails', async () => {
+  const persistedVersion = [2, 3000, 987654321];
   const resolution = await resolveWhatsAppWebVersion({
-    fetchVersion: async () => ({
-      version: [2, 3000, 123],
-      isLatest: false,
-      error: { message: 'Live fetch failed' },
-    }),
-    fallbackVersion,
+    fetchVersion: async () => { throw new Error('Live fetch failed'); },
+    fetchBaileysVersion: async () => {
+      throw new Error('Baileys fallback must not be used');
+    },
+    persistedVersion,
   });
   assert.deepEqual(resolution, {
-    version: fallbackVersion,
+    version: persistedVersion,
     isLatest: false,
+    source: 'last-known-good',
     warning: 'Live fetch failed',
   });
 });
 
-test('resolveWhatsAppWebVersion falls back on rejection or invalid live versions', async () => {
+test('resolveWhatsAppWebVersion falls back to the latest Baileys version', async () => {
   const fallbackVersion = [2, 3000, 987654321];
-  const rejected = await resolveWhatsAppWebVersion({
-    fetchVersion: async () => {
-      throw new Error('Network unavailable');
-    },
-    fallbackVersion,
+  const resolution = await resolveWhatsAppWebVersion({
+    fetchVersion: async () => ({ version: [2, 3000, 123], isLatest: false }),
+    fetchBaileysVersion: async () => ({ version: fallbackVersion, isLatest: true }),
   });
-  assert.deepEqual(rejected, {
+  assert.deepEqual(resolution, {
     version: fallbackVersion,
     isLatest: false,
-    warning: 'Network unavailable',
-  });
-
-  const invalid = await resolveWhatsAppWebVersion({
-    fetchVersion: async () => ({ version: undefined, isLatest: true }),
-    fallbackVersion,
-  });
-  assert.deepEqual(invalid, {
-    version: fallbackVersion,
-    isLatest: false,
-    warning: 'Live version resolver returned no valid latest version',
+    source: 'baileys',
+    warning: 'Live version lookup failed',
   });
 });
 
-test('resolveWhatsAppWebVersion rejects an invalid fallback before fetching a live version', async () => {
-  for (const fallbackVersion of [
-    null,
-    [],
-    [2, 3000],
-    [2, 3000, 0],
-    [2, , 123],
-    [2, '3000', 123],
-    [2, Number.NaN, 123],
-  ]) {
-    let fetchCalled = false;
-    await assert.rejects(
-      resolveWhatsAppWebVersion({
-        fetchVersion: async () => {
-          fetchCalled = true;
-          return { version: [2, 3000, 123], isLatest: true };
-        },
-        fallbackVersion,
-      }),
-      /bundled WhatsApp Web version is invalid/,
-    );
-    assert.equal(fetchCalled, false);
-  }
+test('resolveWhatsAppWebVersion ignores invalid persisted versions', async () => {
+  const fallbackVersion = [2, 3000, 987654321];
+  const resolution = await resolveWhatsAppWebVersion({
+    fetchVersion: async () => { throw new Error('Live lookup failed'); },
+    fetchBaileysVersion: async () => ({ version: fallbackVersion, isLatest: true }),
+    persistedVersion: [2, 3000, 0],
+  });
+  assert.equal(resolution.source, 'baileys');
+  assert.deepEqual(resolution.version, fallbackVersion);
 });
 
-test('resolveWhatsAppWebVersion times out, aborts the request, and returns the valid fallback', async () => {
-  const fallbackVersion = [2, 3000, 987654321];
+test('resolveWhatsAppWebVersion times out, aborts the request, and uses last-known-good', async () => {
+  const persistedVersion = [2, 3000, 987654321];
   let signal;
   const resolution = await resolveWhatsAppWebVersion({
     fetchVersion: ({ signal: requestSignal }) => {
@@ -154,16 +133,34 @@ test('resolveWhatsAppWebVersion times out, aborts the request, and returns the v
         requestSignal.addEventListener('abort', () => reject(new Error('Request aborted')), { once: true });
       });
     },
-    fallbackVersion,
+    fetchBaileysVersion: async () => {
+      throw new Error('Baileys fallback must not be used');
+    },
+    persistedVersion,
     timeoutMs: 5,
   });
 
   assert.equal(signal.aborted, true);
   assert.deepEqual(resolution, {
-    version: fallbackVersion,
+    version: persistedVersion,
     isLatest: false,
-    warning: 'Live version resolver timed out after 5ms',
+    source: 'last-known-good',
+    warning: 'Version lookup timed out after 5ms',
   });
+});
+
+test('resolveWhatsAppWebVersion fails explicitly when no usable version is available', async () => {
+  await assert.rejects(
+    resolveWhatsAppWebVersion({
+      fetchVersion: async () => { throw new Error('Live unavailable'); },
+      fetchBaileysVersion: async () => ({
+        version: [2, 3000, 1043857760],
+        isLatest: false,
+        error: { message: 'Bundled fallback only' },
+      }),
+    }),
+    /No usable WhatsApp Web version is available.*Live unavailable.*Bundled fallback only/,
+  );
 });
 
 test('sent-message cache expires entries, cleans stale values, and evicts oldest entries', () => {
@@ -214,6 +211,137 @@ test('ConnectionManager retains and retrieves sent messages for Baileys resends'
   assert.equal(manager.getMessage({ id: 'unknown' }), undefined);
   await manager.stop();
   assert.equal(manager.getMessage({ id: 'sticker-id' }), undefined);
+});
+
+test('ConnectionManager caches normal sent messages across socket replacement with bounded eviction', async () => {
+  const manager = createTestManager({
+    config: { soundSticker: { resendCacheSize: 2, resendCacheTtlMs: 60_000 } },
+  });
+  let nextId = 0;
+  const makeSendingSocket = () => createFakeSocket({
+    sendImpl: async (jid, content) => ({
+      key: { id: `resend-${++nextId}`, remoteJid: jid, fromMe: true },
+      message: content,
+    }),
+  });
+  const firstSocket = makeSendingSocket();
+  manager._trackSocketMessageKeys(firstSocket);
+  manager._replaceSocket(firstSocket);
+  const firstContent = { conversation: 'first message' };
+  await firstSocket.sendMessage(OWNER, firstContent);
+  assert.deepEqual(manager.getMessage({ id: 'resend-1' }), firstContent);
+
+  const secondSocket = makeSendingSocket();
+  manager._trackSocketMessageKeys(secondSocket);
+  manager._replaceSocket(secondSocket);
+  assert.deepEqual(manager.getMessage({ id: 'resend-1' }), firstContent);
+  const secondContent = { imageMessage: { caption: 'second message' } };
+  await secondSocket.sendMessage(OWNER, secondContent);
+  await secondSocket.sendMessage(OWNER, { conversation: 'third message' });
+  assert.equal(manager.sentMessages.size, 2);
+  assert.equal(manager.getMessage({ id: 'resend-1' }), undefined);
+  assert.deepEqual(
+    manager.getMessage({ id: 'resend-2' }),
+    secondContent,
+  );
+  const missingIdSocket = createFakeSocket({
+    sendImpl: async (jid) => ({
+      key: { remoteJid: jid, fromMe: true },
+      message: { conversation: 'missing ID' },
+    }),
+  });
+  manager._trackSocketMessageKeys(missingIdSocket);
+  manager._replaceSocket(missingIdSocket);
+  await missingIdSocket.sendMessage(OWNER, { conversation: 'missing ID' });
+  assert.equal(manager.sentMessages.size, 2);
+  assert.equal(manager.getMessage({}), undefined);
+  await manager.stop();
+});
+
+test('ConnectionManager caches relayed protocol messages for resend requests', async () => {
+  const manager = createTestManager();
+  const firstSocket = createFakeSocket();
+  const relayCalls = [];
+  firstSocket.relayMessage = async (...args) => {
+    relayCalls.push(args);
+    return 'relay-result';
+  };
+  manager._trackSocketMessageKeys(firstSocket);
+  manager._replaceSocket(firstSocket);
+  const message = {
+    protocolMessage: {
+      type: 0,
+      key: { remoteJid: GROUP, id: 'revoked-message', fromMe: false },
+    },
+  };
+
+  assert.equal(
+    await firstSocket.relayMessage(GROUP, message, { messageId: 'relay-message-id' }),
+    'relay-result',
+  );
+  assert.equal(relayCalls.length, 1);
+  const nextSocket = createFakeSocket();
+  manager._trackSocketMessageKeys(nextSocket);
+  manager._replaceSocket(nextSocket);
+  assert.deepEqual(manager.getMessage({ id: 'relay-message-id' }), message);
+  await manager.stop();
+});
+
+test('ConnectionManager waits for pending credential writes before stopping', async () => {
+  const manager = createTestManager();
+  let finishWrite;
+  let stopped = false;
+  const write = manager._trackCredentialWrite(
+    () => new Promise((resolve) => { finishWrite = resolve; }),
+  );
+  await Promise.resolve();
+  const stopping = manager.stop().then(() => { stopped = true; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(stopped, false);
+  finishWrite();
+  await Promise.all([write, stopping]);
+  assert.equal(stopped, true);
+});
+
+test('ConnectionManager persists a version only after the socket opens', async () => {
+  const sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-version-test-'));
+  const manager = createTestManager({
+    config: { sessionDir, ownerJid: null },
+  });
+  const socket = createFakeSocket();
+  const version = [2, 3000, 1234567890];
+  manager._replaceSocket(socket);
+  manager.socketVersion = version;
+  const versionFile = path.join(sessionDir, 'wa-web-version.json');
+
+  try {
+    assert.equal(fs.existsSync(versionFile), false);
+    manager._handleUpdate(socket, { connection: 'open' });
+    assert.deepEqual(JSON.parse(fs.readFileSync(versionFile, 'utf8')), { version });
+    await manager.stop();
+  } finally {
+    fs.rmSync(sessionDir, { recursive: true, force: true });
+  }
+});
+
+test('createShutdownOnce shares one graceful shutdown across repeated requests', async () => {
+  const logger = createCapturingLogger();
+  let calls = 0;
+  let finishShutdown;
+  const shutdown = createShutdownOnce(() => {
+    calls += 1;
+    return new Promise((resolve) => { finishShutdown = resolve; });
+  }, logger);
+
+  const first = shutdown('SIGTERM');
+  const second = shutdown('SIGINT');
+  assert.strictEqual(second, first);
+  await Promise.resolve();
+  assert.equal(calls, 1);
+  finishShutdown();
+  await first;
+  assert.equal(calls, 1);
+  assert.match(logger.warnings.join('\n'), /already in progress/);
 });
 
 test('ConnectionManager caches exact inbound and outbound message keys for quote reconstruction', async () => {

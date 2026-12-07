@@ -1,9 +1,11 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import path from 'node:path';
 import makeWASocket, {
   Browsers,
   DEFAULT_CONNECTION_CONFIG,
   DisconnectReason,
+  fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
@@ -38,20 +40,72 @@ function isValidWhatsAppVersion(version) {
 }
 
 const WA_VERSION_FETCH_TIMEOUT_MS = 10_000;
+const LAST_KNOWN_GOOD_VERSION_FILE = 'wa-web-version.json';
 
 export async function resolveWhatsAppWebVersion({
   fetchVersion = fetchLatestWaWebVersion,
-  fallbackVersion = DEFAULT_CONNECTION_CONFIG.version,
+  fetchBaileysVersion = fetchLatestBaileysVersion,
+  persistedVersion = null,
   timeoutMs = WA_VERSION_FETCH_TIMEOUT_MS,
 } = {}) {
-  if (!isValidWhatsAppVersion(fallbackVersion)) {
-    throw new TypeError('The bundled WhatsApp Web version is invalid.');
-  }
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
     throw new TypeError('The WhatsApp Web version fetch timeout must be a positive safe integer.');
   }
 
-  const safeFallbackVersion = [...fallbackVersion];
+  const live = await fetchVersionWithTimeout(fetchVersion, timeoutMs);
+  if (isLatestVersionResult(live.result)) {
+    return { version: [...live.result.version], isLatest: true, source: 'live' };
+  }
+
+  const liveWarning = live.warning || describeVersionFailure(live.result, 'Live version lookup failed');
+  if (isUsableFallbackVersion(persistedVersion)) {
+    return {
+      version: [...persistedVersion],
+      isLatest: false,
+      source: 'last-known-good',
+      warning: liveWarning,
+    };
+  }
+
+  const baileys = await fetchVersionWithTimeout(fetchBaileysVersion, timeoutMs);
+  if (isLatestVersionResult(baileys.result) && isUsableFallbackVersion(baileys.result.version)) {
+    return {
+      version: [...baileys.result.version],
+      isLatest: false,
+      source: 'baileys',
+      warning: liveWarning,
+    };
+  }
+
+  const baileysWarning = baileys.warning
+    || describeVersionFailure(baileys.result, 'Baileys version lookup failed');
+  throw new Error(
+    `No usable WhatsApp Web version is available. Live lookup: ${liveWarning}; Baileys fallback: ${baileysWarning}.`,
+  );
+}
+
+function isLatestVersionResult(result) {
+  return Boolean(
+    result
+      && typeof result === 'object'
+      && !Array.isArray(result)
+      && result.isLatest === true
+      && isValidWhatsAppVersion(result.version),
+  );
+}
+
+function isUsableFallbackVersion(version) {
+  return isValidWhatsAppVersion(version)
+    && !version.every((part, index) => part === DEFAULT_CONNECTION_CONFIG.version[index]);
+}
+
+function describeVersionFailure(result, fallback) {
+  return typeof result?.error?.message === 'string' && result.error.message
+    ? result.error.message
+    : fallback;
+}
+
+async function fetchVersionWithTimeout(fetchVersion, timeoutMs) {
   const controller = new AbortController();
   const timedOut = Symbol('timedOut');
   let timeout;
@@ -65,40 +119,47 @@ export async function resolveWhatsAppWebVersion({
         }, timeoutMs);
       }),
     ]);
-
-    if (result === timedOut) {
-      return {
-        version: safeFallbackVersion,
-        isLatest: false,
-        warning: `Live version resolver timed out after ${timeoutMs}ms`,
-      };
-    }
-
-    if (
-      result
-      && typeof result === 'object'
-      && !Array.isArray(result)
-      && result.isLatest === true
-      && isValidWhatsAppVersion(result.version)
-    ) {
-      return { version: [...result.version], isLatest: true };
-    }
-
-    return {
-      version: safeFallbackVersion,
-      isLatest: false,
-      warning: typeof result?.error?.message === 'string' && result.error.message
-        ? result.error.message
-        : 'Live version resolver returned no valid latest version',
-    };
+    return result === timedOut
+      ? { warning: `Version lookup timed out after ${timeoutMs}ms` }
+      : { result };
   } catch (error) {
-    return {
-      version: safeFallbackVersion,
-      isLatest: false,
-      warning: error instanceof Error ? error.message : String(error),
-    };
+    return { warning: error instanceof Error ? error.message : String(error) };
   } finally {
     clearTimeout(timeout);
+  }
+}
+
+function lastKnownGoodVersionPath(sessionDir) {
+  return path.join(sessionDir, LAST_KNOWN_GOOD_VERSION_FILE);
+}
+
+function readLastKnownGoodVersion(sessionDir, logger) {
+  try {
+    const stored = JSON.parse(fs.readFileSync(lastKnownGoodVersionPath(sessionDir), 'utf8'));
+    if (isUsableFallbackVersion(stored?.version)) return [...stored.version];
+    logger.warn('Persisted WhatsApp Web version is invalid; ignoring it.');
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      logger.warn('Persisted WhatsApp Web version could not be read; ignoring it.');
+    }
+  }
+  return null;
+}
+
+function persistLastKnownGoodVersion(sessionDir, version, logger) {
+  if (!isValidWhatsAppVersion(version)) return;
+  const target = lastKnownGoodVersionPath(sessionDir);
+  const temporary = `${target}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(temporary, JSON.stringify({ version }), { mode: 0o600 });
+    fs.renameSync(temporary, target);
+  } catch (error) {
+    try {
+      fs.rmSync(temporary, { force: true });
+    } catch {
+      // The persistence failure is reported below.
+    }
+    logger.warn(`Could not persist the successful WhatsApp Web version: ${error.message}`);
   }
 }
 
@@ -254,6 +315,8 @@ export class ConnectionManager extends EventEmitter {
     this.logger = logger;
     this.getCommandCount = typeof getCommandCount === 'function' ? getCommandCount : null;
     this.socket = null;
+    this.socketVersion = null;
+    this.pendingCredentialWrites = new Set();
     this.sentMessages = createSentMessageCache({
       maxEntries: config?.soundSticker?.resendCacheSize ?? 200,
       ttlMs: config?.soundSticker?.resendCacheTtlMs ?? 60 * 60 * 1000,
@@ -320,25 +383,30 @@ export class ConnectionManager extends EventEmitter {
     if (this.stopping) return;
     const lifecycleGeneration = this.lifecycleGeneration;
     const socketGeneration = ++this.socketGeneration;
+    this.logger.info(`Starting connection attempt for socket generation ${socketGeneration}.`);
     this._replaceSocket(null);
     fs.mkdirSync(this.config.sessionDir, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(this.config.sessionDir);
     if (this.stopping || lifecycleGeneration !== this.lifecycleGeneration) return;
 
-    const versionResolution = await resolveWhatsAppWebVersion();
-    const { version } = versionResolution;
-    if (!versionResolution.isLatest) {
-      const reason = /timed out/i.test(versionResolution.warning)
-        ? 'live lookup timed out'
-        : /malformed|no valid/i.test(versionResolution.warning)
-          ? 'live lookup returned malformed data'
-          : 'live lookup rejected';
-      this.logger.warn(
-        `Socket generation ${socketGeneration}: bundled fallback selected ([${version.join(',')}]); ${reason}: ${versionResolution.warning}`,
+    const persistedVersion = readLastKnownGoodVersion(this.config.sessionDir, this.logger);
+    let versionResolution;
+    try {
+      versionResolution = await resolveWhatsAppWebVersion({ persistedVersion });
+    } catch (error) {
+      this.logger.error(
+        `Socket generation ${socketGeneration}: WA Web version resolution failed: ${error.message}`,
       );
-    } else {
+      throw error;
+    }
+    const { version } = versionResolution;
+    if (versionResolution.source === 'live') {
       this.logger.info(
         `Socket generation ${socketGeneration}: live WA Web version resolved ([${version.join(',')}]).`,
+      );
+    } else {
+      this.logger.warn(
+        `Socket generation ${socketGeneration}: ${versionResolution.source} version fallback selected ([${version.join(',')}]); live lookup failed: ${versionResolution.warning}.`,
       );
     }
 
@@ -372,10 +440,11 @@ export class ConnectionManager extends EventEmitter {
     }
     this._trackSocketMessageKeys(socket);
     this._replaceSocket(socket);
+    this.socketVersion = [...version];
     this.pairingRequested = false;
     this.pairingFailed = false;
 
-    socket.ev.on('creds.update', saveCreds);
+    socket.ev.on('creds.update', () => this._trackCredentialWrite(saveCreds));
     socket.ev.on('connection.update', (update) => this._handleUpdate(socket, update));
     this.emit('socket', socket);
 
@@ -436,6 +505,9 @@ export class ConnectionManager extends EventEmitter {
       this.reconnectAttempt = 0;
       this.openedAt = Date.now();
       this.pairingFailed = false;
+      if (this.socketVersion) {
+        persistLastKnownGoodVersion(this.config.sessionDir, this.socketVersion, this.logger);
+      }
       if (this.pairingTimer) {
         clearTimeout(this.pairingTimer);
         this.pairingTimer = null;
@@ -488,7 +560,7 @@ export class ConnectionManager extends EventEmitter {
       }
 
       this.logger.warn(
-        `Connection closed (raw code ${code ?? 'unknown'}${details}); scheduling recovery.`,
+        `Socket generation ${this.socketGeneration} closed (raw code ${code ?? 'unknown'}${details}); scheduling recovery.`,
       );
       this._scheduleReconnect(code === DisconnectReason.restartRequired);
     }
@@ -543,6 +615,7 @@ export class ConnectionManager extends EventEmitter {
     }
     const socket = this.socket;
     this.socket = null;
+    this.socketVersion = null;
     if (!socket) return;
     this.messageKeys.clear();
     try {
@@ -582,6 +655,23 @@ export class ConnectionManager extends EventEmitter {
     }
   }
 
+  _trackCredentialWrite(saveCreds) {
+    const write = Promise.resolve()
+      .then(() => saveCreds())
+      .catch((error) => {
+        this.logger.error(`Authentication credential save failed: ${error.message}`);
+      });
+    this.pendingCredentialWrites.add(write);
+    void write.finally(() => this.pendingCredentialWrites.delete(write));
+    return write;
+  }
+
+  async _awaitCredentialWrites() {
+    while (this.pendingCredentialWrites.size) {
+      await Promise.all([...this.pendingCredentialWrites]);
+    }
+  }
+
   async stop() {
     if (this.stopPromise) return this.stopPromise;
     this.stopPromise = (async () => {
@@ -595,6 +685,7 @@ export class ConnectionManager extends EventEmitter {
       const socket = this.socket;
       this._disposeSocket();
       this._endSocket(socket);
+      await this._awaitCredentialWrites();
       this._setState('closed');
       this.logger.info('Connection stopped.');
     })();
@@ -616,6 +707,7 @@ export class ConnectionManager extends EventEmitter {
       const socket = this.socket;
       this._disposeSocket();
       this._endSocket(socket);
+      await this._awaitCredentialWrites();
       if (lifecycleGeneration !== this.lifecycleGeneration) return;
       this.stopping = false;
       this.started = false;
@@ -638,7 +730,11 @@ export class ConnectionManager extends EventEmitter {
   }
 
   getMessage(key) {
-    return this.sentMessages.get(key?.id);
+    const message = this.sentMessages.get(key?.id);
+    if (!message && key?.id) {
+      this.logger.debug(`Message resend cache miss for message ${key.id}.`);
+    }
+    return message;
   }
 
   rememberMessageKey(key, { participant = key?.participant, socket } = {}) {
@@ -654,19 +750,32 @@ export class ConnectionManager extends EventEmitter {
   }
 
   _trackSocketMessageKeys(socket) {
-    if (typeof socket?.sendMessage !== 'function') return;
-    const sendMessage = socket.sendMessage.bind(socket);
-    socket.sendMessage = async (...args) => {
-      const sent = await sendMessage(...args);
-      if (this.socket === socket) {
-        const key = sent?.key;
-        this.rememberMessageKey(key, {
-          participant: key?.participant || (key?.fromMe === true ? socket.user?.id : undefined),
-          socket,
-        });
-      }
-      return sent;
-    };
+    if (typeof socket?.sendMessage === 'function') {
+      const sendMessage = socket.sendMessage.bind(socket);
+      socket.sendMessage = async (jid, content, ...args) => {
+        const sent = await sendMessage(jid, content, ...args);
+        if (this.socket === socket) {
+          const key = sent?.key;
+          this.rememberMessageKey(key, {
+            participant: key?.participant || (key?.fromMe === true ? socket.user?.id : undefined),
+            socket,
+          });
+          if (key?.id && sent?.message) this.rememberSent(key.id, sent.message);
+        }
+        return sent;
+      };
+    }
+
+    if (typeof socket?.relayMessage === 'function') {
+      const relayMessage = socket.relayMessage.bind(socket);
+      socket.relayMessage = async (jid, message, options) => {
+        const result = await relayMessage(jid, message, options);
+        if (this.socket === socket && options?.messageId && message) {
+          this.rememberSent(options.messageId, message);
+        }
+        return result;
+      };
+    }
   }
 
   _resolveCommandCount() {

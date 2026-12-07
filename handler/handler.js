@@ -396,6 +396,10 @@ class MessageHandler {
           if (isJidGroup(groupStatus.groupJid)
             && (type === 'notify' || (type === 'append' && isRecentMessage(message)))) {
             await this.handleGroupStatus(socket, message, groupStatus);
+          } else if (isJidGroup(groupStatus.groupJid) && type === 'append') {
+            this.logger.debug?.(
+              `Stale Group Status message ${message?.key?.id || 'unknown'} skipped.`,
+            );
           } else if (!isJidGroup(groupStatus.groupJid)) {
             this.logger.warn(
               `Group Status ignored because its original group JID is missing (message ${message?.key?.id || 'unknown'}).`,
@@ -408,7 +412,12 @@ class MessageHandler {
           await this.handleStatusGroupMention(socket, message);
           continue;
         }
-        if (type !== 'notify' && !(type === 'append' && isRecentMessage(message))) continue;
+        if (type !== 'notify' && !(type === 'append' && isRecentMessage(message))) {
+          this.logger.debug?.(
+            `Stale message ${message?.key?.id || 'unknown'} skipped from ${message?.key?.remoteJid || 'unknown chat'}.`,
+          );
+          continue;
+        }
         await this.processMessage(socket, message, { upsertType: type });
       } catch (error) {
         this.logger.error(`Message processing failure: ${error.message}`);
@@ -431,18 +440,23 @@ class MessageHandler {
     const groupMeta = await this.getGroupMetadata(socket, groupJid, {
       force: true,
       allowStaleOnError: false,
+      operation: 'group status enforcement',
     });
     if (!groupMeta || !Array.isArray(groupMeta.participants)) {
       this.logger.warn(`Group Status ignored because metadata for ${groupJid} is unavailable.`);
       return;
     }
 
-    const senderIds = identityJids(groupMeta, authorJid);
+    const senderIds = identityJids(groupMeta, authorJid, [
+      msg?.key?.participantAlt,
+      msg?.key?.participantPn,
+      msg?.key?.senderPn,
+    ]);
     const isOwner = Boolean(
       this.config.ownerJid && senderIds.includes(normalizeJid(this.config.ownerJid)),
     );
     const isSudo = senderIds.some((id) => this.db.isOperator(id));
-    const isAdmin = isGroupAdmin(groupMeta, authorJid);
+    const isAdmin = senderIds.some((id) => isGroupAdmin(groupMeta, id));
     const isAlly = senderIds.some((id) => this.db.isAlly(groupJid, id));
     const botJid = normalizeJid(socket.user?.id);
 
@@ -533,13 +547,19 @@ class MessageHandler {
       || normalizeJid(msg.key?.participant);
     if (!senderJid) return;
 
-    const groupMeta = await this.getGroupMetadata(socket, protectedGroup);
+    const groupMeta = await this.getGroupMetadata(socket, protectedGroup, {
+      operation: 'status mention authorization',
+    });
     this.db.ensureGroup(protectedGroup, groupMeta?.subject || null);
     const botJid = normalizeJid(socket.user?.id);
-    const senderIds = identityJids(groupMeta, senderJid);
+    const senderIds = identityJids(groupMeta, senderJid, [
+      msg.key?.participantAlt,
+      msg.key?.participantPn,
+      msg.key?.senderPn,
+    ]);
     const isOwner = Boolean(this.config.ownerJid && senderIds.includes(this.config.ownerJid));
     const isSudo = senderIds.some((id) => this.db.isOperator(id));
-    const isAdmin = isGroupAdmin(groupMeta, senderJid);
+    const isAdmin = senderIds.some((id) => isGroupAdmin(groupMeta, id));
     const isAlly = senderIds.some((id) => this.db.isAlly(protectedGroup, id));
     if (isExemptFromRunes({
       senderJid,
@@ -593,11 +613,14 @@ class MessageHandler {
     }
     if (!key.id) return;
     if (isCiphertextStub(msg)) {
-      this.logger.debug(
+      this.logger.debug?.(
         `Ciphertext stub skipped because decrypted content is unavailable (message ${key.id}).`,
       );
       return;
     }
+    this.logger.debug?.(
+      `Incoming ${isJidGroup(key.remoteJid) ? 'group' : 'direct'} message ${key.id} received.`,
+    );
 
     const botJid = normalizeJid(socket.user?.id);
     const ownerJid = this.config.ownerJid;
@@ -618,10 +641,15 @@ class MessageHandler {
 
     let groupMeta = null;
     if (isGroup) {
-      groupMeta = await this.getGroupMetadata(socket, chatJid);
+      groupMeta = await this.getGroupMetadata(socket, chatJid, {
+        operation: 'message authorization',
+      });
     }
 
-    const senderIds = identityJids(groupMeta, senderJid);
+    const senderAliases = isGroup
+      ? [key.participantAlt, key.participantPn, key.senderPn]
+      : [key.remoteJidAlt];
+    const senderIds = identityJids(groupMeta, senderJid, senderAliases);
     if (isGroup
       && !isProtocolRevokeMessage(msg.message)
       && typeof key.id === 'string'
@@ -698,7 +726,7 @@ class MessageHandler {
     const targets = extractTargets({ message: msg.message, text: parsed?.argsText || text, mentions });
     const targetJid = targets[0] || null;
 
-    const isAdmin = isGroup ? isGroupAdmin(groupMeta, senderJid) : false;
+    const isAdmin = isGroup && senderIds.some((id) => isGroupAdmin(groupMeta, id));
     const privileged = isOwner
       || isSudo
       || isAdmin
@@ -719,13 +747,27 @@ class MessageHandler {
       if (filtered) return;
     }
 
-    if (!allowsAccess(getAccessMode(this.db), { isOwner, isSudo })) return;
+    if (!allowsAccess(getAccessMode(this.db), { isOwner, isSudo })) {
+      this.logger.debug?.(
+        `Access mode rejected message ${key.id}; owner=${isOwner}, operator=${isSudo}.`,
+      );
+      return;
+    }
 
-    if (!isOwner && this.db.isGloballyBanned(senderJid)) return;
+    if (!isOwner && senderIds.some((id) => this.db.isGloballyBanned(id))) {
+      this.logger.debug?.(`Globally banned identity rejected message ${key.id}.`);
+      return;
+    }
 
     this.db.recordActivity(senderJid, { groupJid: isGroup ? chatJid : null });
 
-    if (isGroup && this.db.isBannedFromGroup(chatJid, senderJid) && !isOwner && !isSudo) {
+    if (
+      isGroup
+      && senderIds.some((id) => this.db.isBannedFromGroup(chatJid, id))
+      && !isOwner
+      && !isSudo
+    ) {
+      this.logger.debug?.(`Group-banned identity rejected message ${key.id} in ${chatJid}.`);
       if (isBotAdmin(groupMeta, botJid)) {
         try {
           await socket.groupParticipantsUpdate(chatJid, [senderJid], 'remove');
@@ -819,6 +861,7 @@ class MessageHandler {
       isGroup,
       groupMeta,
       senderJid,
+      senderJids: senderIds,
       botJid,
       isOwner,
       isSudo,
@@ -1022,7 +1065,11 @@ class MessageHandler {
     }
   }
 
-  async getGroupMetadata(socket, groupJid, { force = false, allowStaleOnError = true } = {}) {
+  async getGroupMetadata(
+    socket,
+    groupJid,
+    { force = false, allowStaleOnError = true, operation = 'group operation' } = {},
+  ) {
     const now = Date.now();
     const cached = this.metadataCache.get(groupJid);
     if (!force && cached && cached.expiresAt > now) return cached.meta;
@@ -1033,8 +1080,10 @@ class MessageHandler {
         expiresAt: now + this.config.groupMetadataTtlMs,
       });
       return meta;
-    } catch (error) {
-      this.logger.debug(`Group metadata unavailable: ${error.message}`);
+    } catch {
+      this.logger.debug?.(
+        `Group metadata retrieval failed for ${groupJid} during ${operation}; the existing stale-cache policy applies.`,
+      );
       return allowStaleOnError ? cached?.meta || null : null;
     }
   }

@@ -46,6 +46,10 @@ test('admin requirements allow owners and sudo operators but not ordinary member
   };
   assert.equal(checkPermissions(base).allowed, false);
   assert.equal(checkPermissions({ ...base, senderJid: 'admin@s.whatsapp.net' }).allowed, true);
+  assert.equal(checkPermissions({
+    ...base,
+    senderJids: ['admin@s.whatsapp.net'],
+  }).allowed, true);
   assert.equal(checkPermissions({ ...base, isSudo: true }).allowed, true);
   assert.equal(checkPermissions({ ...base, isOwner: true }).allowed, true);
   assert.match(checkPermissions(base).reason, /group admins/i);

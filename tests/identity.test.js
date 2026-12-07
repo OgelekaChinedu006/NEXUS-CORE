@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalUserJid, participantAliases, sameUser } from '../lib/identity.js';
+import {
+  canonicalUserJid,
+  identityJids,
+  participantAliases,
+  sameUser,
+} from '../lib/identity.js';
 
 const groupMeta = {
   participants: [
@@ -118,4 +123,14 @@ test('sameUser distinguishes different participants and handles bad input', () =
   assert.equal(sameUser(groupMeta, 'garbage', 'garbage'), false);
   assert.equal(sameUser(null, 'a@s.whatsapp.net', 'a:2@s.whatsapp.net'), true);
   assert.equal(sameUser(null, 'a@s.whatsapp.net', 'b@s.whatsapp.net'), false);
+});
+
+test('identityJids includes message-level aliases and canonical participant aliases', () => {
+  const meta = {
+    participants: [{ id: '2348012345678@s.whatsapp.net', admin: 'admin' }],
+  };
+  assert.deepEqual(
+    identityJids(meta, '111111111111111@lid', ['2348012345678:4@s.whatsapp.net']),
+    ['111111111111111@lid', '2348012345678@s.whatsapp.net'],
+  );
 });
