@@ -1,5 +1,6 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { CommandError } from '../../lib/helpers.js';
+import { CommandError, normalizeJid } from '../../lib/helpers.js';
+import { canonicalUserJid, participantAliases } from '../../lib/identity.js';
 import { MEDIA_RUNE_CATEGORIES, resolveRuneSetting } from '../../lib/runes.js';
 
 const CATEGORY_SET = new Set(MEDIA_RUNE_CATEGORIES);
@@ -7,7 +8,7 @@ const MODE_SET = new Set(['mercy', 'grace', 'exile']);
 const ACTIONS = 'on, off, mercy, grace, exile';
 
 function usage(ctx) {
-  return `Use ${ctx.prefix}mediarune <${MEDIA_RUNE_CATEGORIES.join('|')}|all|status|help>.`;
+  return `Use ${ctx.prefix}mediarune <${MEDIA_RUNE_CATEGORIES.join('|')}|all|reset @user|status|help>.`;
 }
 
 function statusLines(ctx) {
@@ -25,6 +26,7 @@ function subcommandLines(ctx) {
     `${prefix}mediarune`,
     ...MEDIA_RUNE_CATEGORIES.map((category) => `├── ${category}`),
     '├── all — supports all on and all off',
+    '├── reset @user — clear one participant’s Media Room history',
     '├── status — show current settings',
     '└── help — display usage instructions',
   ];
@@ -42,6 +44,7 @@ function helpLines(ctx) {
     `${prefix}mediarune <type> mercy`,
     `${prefix}mediarune <type> grace`,
     `${prefix}mediarune <type> exile`,
+    `${prefix}mediarune reset @user`,
     '',
     'GLOBAL CONTROLS',
     `${prefix}mediarune all on`,
@@ -73,7 +76,7 @@ export default {
   aliases: ['anti-media'],
   description: 'Configure group restrictions for stickers and other media.',
   category: 'atlas-rune',
-  usage: 'mediarune <sticker|image|video|audio|document|all|status|help>',
+  usage: 'mediarune <sticker|image|video|audio|document|all|reset @user|status|help>',
   permissions: ['admin'],
   cooldownMs: 2000,
   async execute(ctx) {
@@ -86,6 +89,58 @@ export default {
       if (action || extra.length) throw new CommandError(usage(ctx));
       await ctx.reply(fullFrame('🧿 ATLAS MEDIA RUNE', helpLines(ctx)));
       return;
+    }
+
+    if (target === 'reset') {
+      if (!action?.startsWith('@') || extra.length) {
+        throw new CommandError(`Use ${ctx.prefix}mediarune reset @user.`);
+      }
+
+      const mentionedJids = [...new Set(
+        (ctx.mentions || []).map(normalizeJid).filter(Boolean),
+      )];
+      const participants = Array.isArray(ctx.groupMeta?.participants)
+        ? ctx.groupMeta.participants
+        : [];
+      const targets = new Map();
+      for (const mentionedJid of mentionedJids) {
+        const matches = participants.filter((participant) =>
+          participantAliases(participant).includes(mentionedJid));
+        if (matches.length !== 1) {
+          throw new CommandError('Mention exactly one current group participant to reset.');
+        }
+        const participant = matches[0];
+        const canonicalJid = canonicalUserJid(ctx.groupMeta, mentionedJid);
+        const existing = targets.get(canonicalJid);
+        if (existing && existing !== participant) {
+          throw new CommandError('Mention exactly one current group participant to reset.');
+        }
+        targets.set(canonicalJid, participant);
+      }
+      if (targets.size !== 1) {
+        throw new CommandError('Mention exactly one current group participant to reset.');
+      }
+
+      const [[targetJid, participant]] = targets;
+      const ids = participantAliases(participant);
+      if (!ids.includes(targetJid)) ids.unshift(targetJid);
+      let changes = 0;
+      for (const id of ids) {
+        for (const category of MEDIA_RUNE_CATEGORIES) {
+          changes += ctx.db.runes.resetViolation(ctx.chatJid, id, category);
+          ctx.db.runes.releaseEvent?.(`mercy:${ctx.chatJid}:${id}`, category);
+        }
+      }
+      ctx.db.logAudit?.(ctx.senderJid, 'media-rune-reset', targetJid, ctx.chatJid);
+      await ctx.reply(
+        fullFrame('🧿 ATLAS MEDIA RUNE', [
+          `🩸 SOUL: @${targetJid.split('@')[0]}`,
+          `⛓ CATEGORY RECORDS CLEARED: ${changes}`,
+          'Only this participant’s Media Room history in this group was touched.',
+        ]),
+        { mentions: [targetJid] },
+      );
+      return { reset: true, targetJid, changes };
     }
 
     if (target === 'status') {

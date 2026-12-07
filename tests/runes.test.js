@@ -10,6 +10,11 @@ import { NexusDatabase } from '../lib/database.js';
 import { createLogger } from '../lib/logger.js';
 import { CommandError } from '../lib/helpers.js';
 import {
+  clearStickerAudioRegistrations,
+  installStickerAudioPatch,
+  registerStickerAudio,
+} from '../lib/sound-sticker-protobuf.js';
+import {
   GLOBAL_RUNE_SCOPE,
   MEDIA_RUNE_CATEGORIES,
   RuneStore,
@@ -2627,6 +2632,7 @@ test('mediarune configures independent category state and preserves modes in glo
   for (const action of ['on', 'off', 'mercy', 'grace', 'exile']) {
     assert.match(help.replies[0].text, new RegExp(`<type> ${action}`));
   }
+  assert.match(help.replies[0].text, /mediarune reset @user/);
   assert.match(help.replies[0].text, /mediarune all on/);
   assert.match(help.replies[0].text, /mediarune all off/);
   const defaultListing = runeCtx(db, { args: [] });
@@ -2635,6 +2641,7 @@ test('mediarune configures independent category state and preserves modes in glo
     assert.match(defaultListing.replies[0].text, new RegExp(`├── ${category}`));
   }
   assert.match(defaultListing.replies[0].text, /├── all — supports all on and all off/);
+  assert.match(defaultListing.replies[0].text, /reset @user — clear one participant’s Media Room history/);
   assert.match(defaultListing.replies[0].text, /├── status — show current settings/);
   assert.match(defaultListing.replies[0].text, /└── help — display usage instructions/);
   const status = runeCtx(db, { args: ['status'] });
@@ -2664,6 +2671,143 @@ test('mediarune configures independent category state and preserves modes in glo
   );
   assert.equal(resolveRuneSetting(dispatch.db, GROUP, 'sticker').enabled, false);
   assert.equal(resolveRuneSetting(dispatch.db, GROUP, 'sticker').mode, 'mercy');
+});
+
+test('mediarune reset clears only one tagged participant’s Media Room state', async (t) => {
+  const db = freshDb(t);
+  db.ensureGroup(GROUP, 'Domain');
+  db.ensureGroup(OTHER_GROUP, 'Other Domain');
+  const command = (await loadCommands(path.join(path.resolve(import.meta.dirname, '..'), 'commands'), logger))
+    .get('mediarune');
+  const memberLid = '123456789012345@lid';
+  const groupMeta = makeGroupMeta();
+  groupMeta.participants[0] = { id: MEMBER, lid: memberLid, phoneNumber: '111' };
+  const modes = ['mercy', 'grace', 'exile', 'grace', 'mercy'];
+
+  for (const [index, category] of MEDIA_RUNE_CATEGORIES.entries()) {
+    db.runes.setSetting(GROUP, category, { enabled: true, mode: modes[index] });
+    for (const id of [MEMBER, memberLid]) {
+      db.runes.incrementViolation(GROUP, id, category);
+      db.runes.recordEvent(`mercy:${GROUP}:${id}`, category, 10);
+    }
+    db.runes.incrementViolation(GROUP, OTHER, category);
+    db.runes.recordEvent(`mercy:${GROUP}:${OTHER}`, category, 10);
+    db.runes.incrementViolation(OTHER_GROUP, MEMBER, category);
+    db.runes.recordEvent(`mercy:${OTHER_GROUP}:${MEMBER}`, category, 10);
+  }
+  db.runes.incrementViolation(GROUP, MEMBER, 'link');
+  db.runes.recordEvent(`mercy:${GROUP}:${MEMBER}`, 'link', 10);
+  db.runes.claimEvent(`media:${GROUP}:dedupe`, 'sticker', 10);
+  const settingsBefore = MEDIA_RUNE_CATEGORIES.map((category) => {
+    const setting = resolveRuneSetting(db, GROUP, category);
+    return [category, setting.enabled, setting.mode];
+  });
+
+  const ctx = runeCtx(db, {
+    args: ['reset', '@member'],
+    mentions: [memberLid],
+    targetJid: memberLid,
+    targetJids: [memberLid],
+    groupMeta,
+  });
+  const result = await command.execute(ctx.ctx);
+
+  assert.deepEqual(result, { reset: true, targetJid: MEMBER, changes: MEDIA_RUNE_CATEGORIES.length * 2 });
+  for (const category of MEDIA_RUNE_CATEGORIES) {
+    for (const id of [MEMBER, memberLid]) {
+      assert.equal(db.runes.getViolationCount(GROUP, id, category), 0);
+      assert.equal(db.runes.hasEvent(`mercy:${GROUP}:${id}`, category), false);
+    }
+    assert.equal(db.runes.getViolationCount(GROUP, OTHER, category), 1);
+    assert.equal(db.runes.hasEvent(`mercy:${GROUP}:${OTHER}`, category), true);
+    assert.equal(db.runes.getViolationCount(OTHER_GROUP, MEMBER, category), 1);
+    assert.equal(db.runes.hasEvent(`mercy:${OTHER_GROUP}:${MEMBER}`, category), true);
+  }
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'link'), 1);
+  assert.equal(db.runes.hasEvent(`mercy:${GROUP}:${MEMBER}`, 'link'), true);
+  assert.equal(db.runes.hasEvent(`media:${GROUP}:dedupe`, 'sticker'), true);
+  assert.deepEqual(
+    MEDIA_RUNE_CATEGORIES.map((category) => {
+      const setting = resolveRuneSetting(db, GROUP, category);
+      return [category, setting.enabled, setting.mode];
+    }),
+    settingsBefore,
+  );
+  assert.deepEqual(ctx.replies[0].options, { mentions: [MEMBER] });
+});
+
+test('mediarune reset requires exactly one tagged current group participant', async (t) => {
+  const db = freshDb(t);
+  db.ensureGroup(GROUP, 'Domain');
+  const command = (await loadCommands(path.join(path.resolve(import.meta.dirname, '..'), 'commands'), logger))
+    .get('mediarune');
+  const invalidTargets = [
+    { mentions: [] },
+    { mentions: [MEMBER, OTHER] },
+    { mentions: ['777@s.whatsapp.net'] },
+  ];
+
+  for (const overrides of invalidTargets) {
+    const ctx = runeCtx(db, {
+      args: ['reset', '@member'],
+      groupMeta: makeGroupMeta(),
+      ...overrides,
+    });
+    await assert.rejects(() => command.execute(ctx.ctx), /current group participant/);
+  }
+  await assert.rejects(
+    () => command.execute(runeCtx(db, {
+      args: ['reset', '@member', '@other'],
+      mentions: [MEMBER, OTHER],
+    }).ctx),
+    /Use !mediarune reset @user/,
+  );
+  await assert.rejects(
+    () => command.execute(runeCtx(db, {
+      args: ['reset', '@member'],
+      mentions: [MEMBER],
+      isAdmin: false,
+    }).ctx),
+    /Only group admins/,
+  );
+});
+
+test('mediarune reset is dispatched from a tagged group command', async (t) => {
+  const { db, socket, handler } = createHarness(t);
+  db.ensureGroup(GROUP, 'Test Domain');
+  db.runes.incrementViolation(GROUP, MEMBER, 'sticker');
+  handler.registry = await loadCommands(path.join(path.resolve(import.meta.dirname, '..'), 'commands'), logger);
+
+  await handler.processMessage(socket, makeMessage({
+    id: 'MEDIA-RESET-COMMAND',
+    sender: ADMIN,
+    text: '!mediarune reset @111',
+    message: {
+      extendedTextMessage: {
+        text: '!mediarune reset @111',
+        contextInfo: { mentionedJid: [MEMBER] },
+      },
+    },
+  }));
+
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'sticker'), 0);
+  assert.ok(socket.sent.some((entry) => entry.content.text?.includes('CATEGORY RECORDS CLEARED: 1')));
+});
+
+test('changing a Media Room mode preserves accumulated violation history', async (t) => {
+  const db = freshDb(t);
+  db.ensureGroup(GROUP, 'Domain');
+  const command = (await loadCommands(path.join(path.resolve(import.meta.dirname, '..'), 'commands'), logger))
+    .get('mediarune');
+  db.runes.setSetting(GROUP, 'sticker', { enabled: true, mode: 'grace' });
+  db.runes.incrementViolation(GROUP, MEMBER, 'sticker');
+  db.runes.incrementViolation(GROUP, MEMBER, 'sticker');
+
+  for (const mode of ['mercy', 'exile', 'grace']) {
+    await command.execute(runeCtx(db, { args: ['sticker', mode] }).ctx);
+    assert.equal(resolveRuneSetting(db, GROUP, 'sticker').mode, mode);
+    assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'sticker'), 2);
+  }
 });
 
 test('Media Rune settings persist across database reopen and remain group-scoped', (t) => {
@@ -2733,6 +2877,44 @@ test('Media Rune detects nested media variants and enforces only enabled categor
   );
   assert.deepEqual(disabled.socket.removed, [MEMBER]);
   assert.ok(disabled.socket.sent.some((entry) => entry.content.delete?.id === 'EXILE-VIDEO'));
+});
+
+test('Media Rune retains normal sticker handling and recognizes Baileys-decoded sound stickers', async (t) => {
+  clearStickerAudioRegistrations();
+  t.after(() => clearStickerAudioRegistrations());
+  installStickerAudioPatch();
+  const stickerHash = Buffer.alloc(32, 7);
+  const audio = Buffer.from(proto.Message.AudioMessage.encode(
+    proto.Message.AudioMessage.create({
+      mimetype: 'audio/ogg; codecs=opus',
+      seconds: 2,
+      ptt: true,
+    }),
+  ).finish());
+  registerStickerAudio(stickerHash, audio);
+  const encoded = proto.Message.encode(proto.Message.create({
+    stickerMessage: { fileSha256: stickerHash, isAnimated: true, width: 512, height: 512 },
+  })).finish();
+  const soundSticker = proto.Message.decode(encoded);
+  clearStickerAudioRegistrations();
+
+  assert.deepEqual(Object.keys(soundSticker), ['stickerMessage']);
+  assert.equal(soundSticker.audioMessage, null);
+  assert.equal(detectMediaRuneCategory(soundSticker), 'sticker');
+
+  const { db, socket, handler } = createHarness(t);
+  db.ensureGroup(GROUP, 'Test Domain');
+  db.runes.setSetting(GROUP, 'sticker', { enabled: true, mode: 'grace' });
+  const messages = [
+    ['NORMAL-STICKER', { stickerMessage: {} }],
+    ['SOUND-STICKER', soundSticker],
+  ];
+  for (const [id, message] of messages) {
+    await handler.processMessage(socket, makeMessage({ id, message }));
+    assert.ok(socket.sent.some((entry) => entry.content.delete?.id === id), id);
+  }
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'sticker'), 2);
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'audio'), 0);
 });
 
 test('mercy events survive prune and reset clears the mercy mark', (t) => {
