@@ -305,7 +305,11 @@ test('!guess rejects non-numeric and out-of-range arguments without consuming an
   const { games, session } = setup();
   for (const arg of ['abc', '0', '101', '3.5', '-5', '1e2']) {
     const { ctx } = makeCtx(games, { args: [arg], argsText: arg });
-    await assert.rejects(() => guess.execute(ctx), CommandError, arg);
+    await assert.rejects(() => guess.execute(ctx), (error) => {
+      assert.equal(error.code, 'COMMAND_USAGE', arg);
+      assert.match(error.message, /Name a whole number from 1 to 100/);
+      return true;
+    });
   }
   assert.equal(session.data.attempts, 0);
 });

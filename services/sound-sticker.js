@@ -2,14 +2,14 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import os from 'node:os';
 import path from 'node:path';
-import { mkdtemp, open, readFile, rm, stat } from 'node:fs/promises';
+import { lstat, mkdtemp, open, readFile, readdir, rm, stat } from 'node:fs/promises';
 import {
   downloadContentFromMessage,
   generateWAMessageFromContent,
   prepareWAMessageMedia,
   proto,
 } from '@whiskeysockets/baileys';
-import { CommandError } from '../lib/helpers.js';
+import { CommandError, commandUsageError } from '../lib/helpers.js';
 import {
   clearStickerAudioRegistrations,
   encodeAndVerifySoundSticker,
@@ -40,6 +40,49 @@ const DEFAULT_CONFIG = Object.freeze({
   ffmpegPath: 'ffmpeg',
   ffprobePath: 'ffprobe',
 });
+
+export const SOUND_STICKER_TEMP_RETENTION_MS = 2 * 60 * 60 * 1000;
+
+export async function cleanupOrphanedSoundStickerDirs({
+  rootDir = os.tmpdir(),
+  activeDirs = new Set(),
+  maxAgeMs = SOUND_STICKER_TEMP_RETENTION_MS,
+  now = Date.now(),
+  readdirImpl = readdir,
+  lstatImpl = lstat,
+  rmImpl = rm,
+} = {}) {
+  const root = path.resolve(rootDir);
+  const active = new Set(
+    [...activeDirs].map((entry) => path.resolve(String(entry))),
+  );
+  let removed = 0;
+  let entries = [];
+  try {
+    entries = await readdirImpl(root, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { removed, failed: 0 };
+    throw error;
+  }
+
+  let failed = 0;
+  for (const entry of entries) {
+    if (!entry?.name || !entry.name.startsWith('nexus-sound-sticker-')) continue;
+    const candidate = path.resolve(root, entry.name);
+    if (path.dirname(candidate) !== root || active.has(candidate)) continue;
+    try {
+      const info = await lstatImpl(candidate);
+      if (!info.isDirectory() || info.isSymbolicLink()) continue;
+      if (now - info.mtimeMs < maxAgeMs) continue;
+      await rmImpl(candidate, { recursive: true, force: true });
+      removed += 1;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') failed += 1;
+    }
+  }
+  return { removed, failed };
+}
+
 const VIDEO_WRAPPERS = Object.freeze([
   'ephemeralMessage',
   'documentWithCaptionMessage',
@@ -143,7 +186,7 @@ export async function writeMediaStream(stream, destination, { maxBytes, timeoutM
       written += buffer.length;
       if (written > maxBytes) {
         stream.destroy?.();
-        throw new CommandError('The quoted video exceeds the configured input-size limit.');
+        throw commandUsageError('The quoted video exceeds the configured input-size limit.');
       }
       let offset = 0;
       while (offset < buffer.length) {
@@ -444,8 +487,18 @@ export class SoundStickerService {
     this.semaphore = new BoundedSemaphore(this.config.maxConcurrent);
     this.toolsReady = null;
     this.activeJobs = new Set();
+    this.activeWorkDirs = new Set();
     this.disposed = false;
     installStickerAudioPatch();
+  }
+
+  async cleanupOrphanedWorkDirs({ now = Date.now(), maxAgeMs } = {}) {
+    return cleanupOrphanedSoundStickerDirs({
+      rootDir: os.tmpdir(),
+      activeDirs: this.activeWorkDirs,
+      now,
+      maxAgeMs,
+    });
   }
 
   async createAndSend({
@@ -460,7 +513,7 @@ export class SoundStickerService {
     }
     const videoMessage = findQuotedVideo(quoted?.message);
     if (!videoMessage) {
-      throw new CommandError('Reply to a video with !resonate to create a sound sticker.');
+      throw commandUsageError('Reply to a video with !resonate to create a sound sticker.');
     }
     if (!socket?.waUploadToServer || typeof socket.relayMessage !== 'function') {
       throw new CommandError('The WhatsApp connection is not ready to upload a sound sticker.');
@@ -492,6 +545,7 @@ export class SoundStickerService {
     const createTempDir = this.dependencies.createTempDir ||
       (() => mkdtemp(path.join(os.tmpdir(), 'nexus-sound-sticker-')));
     const workDir = await createTempDir();
+    this.activeWorkDirs.add(path.resolve(workDir));
     const inputPath = path.join(workDir, 'input-video');
     const stickerPath = path.join(workDir, 'sticker.webp');
     const audioPath = path.join(workDir, 'audio.ogg');
@@ -522,9 +576,11 @@ export class SoundStickerService {
 
       const probe = this.dependencies.probeVideo || probeVideo;
       const videoInfo = await probe(inputPath, this.config, deadline);
-      if (!videoInfo.video) throw new CommandError('The quoted media does not contain a video stream.');
+      if (!videoInfo.video) {
+        throw commandUsageError('The quoted media does not contain a video stream.');
+      }
       if (!videoInfo.hasAudio) {
-        throw new CommandError('That video has no audio track, so it cannot become a sound sticker.');
+        throw commandUsageError('That video has no audio track, so it cannot become a sound sticker.');
       }
       const duration = clipDuration(videoInfo.duration, this.config.maxDurationSeconds);
 
@@ -607,7 +663,11 @@ export class SoundStickerService {
       if (registeredHash && !relayStarted) unregisterStickerAudio(registeredHash);
       throw error;
     } finally {
-      await rm(workDir, { recursive: true, force: true });
+      try {
+        await rm(workDir, { recursive: true, force: true });
+      } finally {
+        this.activeWorkDirs.delete(path.resolve(workDir));
+      }
     }
   }
 

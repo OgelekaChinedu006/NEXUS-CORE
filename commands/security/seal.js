@@ -1,5 +1,5 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { CommandError } from '../../lib/helpers.js';
+import { commandUsageError } from '../../lib/helpers.js';
 
 export default {
   name: 'seal',
@@ -13,7 +13,7 @@ export default {
     let next = ctx.group?.sealed ? 0 : 1;
     if (['on', 'true', '1', 'enable'].includes(value)) next = 1;
     else if (['off', 'false', '0', 'disable'].includes(value)) next = 0;
-    else if (value) throw new CommandError('Use on or off.');
+    else if (value) throw commandUsageError('Use on or off.');
     ctx.db.updateGroup(ctx.chatJid, { sealed: next });
     await ctx.reply(
       fullFrame('🔐 SEAL', [

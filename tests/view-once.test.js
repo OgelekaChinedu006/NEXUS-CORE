@@ -711,6 +711,7 @@ test('inspectViewOnceMessage rejects missing, plain and unsupported messages', (
 test('recoverQuotedViewOnce requires a quoted view-once message and a usable buffer', async () => {
   await assert.rejects(() => recoverQuotedViewOnce({ quoted: null }), (error) => {
     assert.equal(error instanceof CommandError, true);
+    assert.equal(error.code, 'COMMAND_USAGE');
     assert.equal(error.message, MISSING_QUOTE);
     return true;
   });
@@ -718,6 +719,7 @@ test('recoverQuotedViewOnce requires a quoted view-once message and a usable buf
   await assert.rejects(
     () => recoverQuotedViewOnce({ quoted: { message: { conversation: 'text' } } }),
     (error) => {
+      assert.equal(error.code, 'COMMAND_USAGE');
       assert.equal(error.message, UNSUPPORTED);
       return true;
     },
@@ -733,6 +735,7 @@ test('recoverQuotedViewOnce requires a quoted view-once message and a usable buf
       }),
     (error) => {
       assert.equal(error instanceof CommandError, true);
+      assert.equal(error.code, 'COMMAND_ERROR');
       assert.equal(error.message, RETRIEVAL_FAILED);
       return true;
     },
@@ -824,6 +827,7 @@ test('!vv does not claim success when the quote, media, download or delivery fai
   });
   await assert.rejects(() => command.execute(deliveryThrow.ctx), (error) => {
     assert.equal(error.message, DELIVERY_FAILED);
+    assert.equal(error.code, 'COMMAND_ERROR');
     return true;
   });
   assert.equal(deliveryThrow.replies.length, 0);

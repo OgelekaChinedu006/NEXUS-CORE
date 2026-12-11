@@ -446,6 +446,18 @@ test('!sequence medium starts from the medium pool', async () => {
   games.shutdown();
 });
 
+test('!sequence rejects an unsupported difficulty as usage', async () => {
+  const games = createGameManager({ logger: silent });
+  const { ctx } = makeCtx(games, { args: ['legendary'], argsText: 'legendary' });
+  await assert.rejects(() => sequence.execute(ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /Choose a difficulty/);
+    return true;
+  });
+  assert.equal(games.hasSession(GROUP), false);
+  games.shutdown();
+});
+
 test('!sequence with no argument while a game runs shows its status', async () => {
   const { games, session } = setup();
   const { ctx, replies } = makeCtx(games);
@@ -483,7 +495,11 @@ test('!sequence rejects invalid answers without consuming an attempt', async () 
   const { games, session } = setup();
   for (const arg of ['abc', '3.5', 'ten', '1e2']) {
     const { ctx } = makeCtx(games, { args: [arg], argsText: arg });
-    await assert.rejects(() => sequence.execute(ctx), CommandError, arg);
+    await assert.rejects(() => sequence.execute(ctx), (error) => {
+      assert.equal(error.code, 'COMMAND_USAGE', arg);
+      assert.equal(error.message, 'Name a whole number for the next term.');
+      return true;
+    });
   }
   assert.equal(session.data.attempts, 0);
 });

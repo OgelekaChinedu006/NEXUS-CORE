@@ -564,10 +564,18 @@ test('the command shows status, plays moves and validates cells while a game run
   assert.match(move.replies[0].text, /placed X/);
 
   const invalid = makeCtx(games, { args: ['10'], argsText: '10' });
-  await assert.rejects(() => tictactoeCommand.execute(invalid.ctx), CommandError);
+  await assert.rejects(() => tictactoeCommand.execute(invalid.ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.equal(error.message, 'Choose a cell number from 1 to 9.');
+    return true;
+  });
 
   const spectator = makeCtx(games, { args: ['2'], argsText: '2', senderJid: SPECTATOR });
-  await assert.rejects(() => tictactoeCommand.execute(spectator.ctx), CommandError);
+  await assert.rejects(() => tictactoeCommand.execute(spectator.ctx), (error) => {
+    assert.ok(error instanceof CommandError);
+    assert.notEqual(error.code, 'COMMAND_USAGE');
+    return true;
+  });
   assert.equal(session.data.board[1], null);
   assert.equal(games.get(GROUP), session);
 });

@@ -1,5 +1,5 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { CommandError, sanitizeField } from '../../lib/helpers.js';
+import { commandUsageError, sanitizeField } from '../../lib/helpers.js';
 
 const DEFAULT_ABSENCE_MESSAGE =
   'ΠΣXUS CΩRΣ is absent from the domain. Do not mistake silence for weakness.';
@@ -46,7 +46,7 @@ export default {
 
     if (action === 'message') {
       const message = sanitizeField(ctx.args.slice(1).join(' '), 300);
-      if (!message) throw new CommandError('Provide the absence notice text.');
+      if (!message) throw commandUsageError('Provide the absence notice text.');
       ctx.db.setSetting('absence_message', message);
       ctx.db.logAudit(ctx.senderJid, 'absence-message');
       await ctx.reply(fullFrame('🌑 ABSENCE', ['The absence notice has been rewritten.']));
@@ -61,6 +61,6 @@ export default {
       return;
     }
 
-    throw new CommandError('Use status, on, off, message <text> or reset.');
+    throw commandUsageError('Use status, on, off, message <text> or reset.');
   },
 };

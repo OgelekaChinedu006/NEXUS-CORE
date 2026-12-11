@@ -534,10 +534,18 @@ test('the command shows status, plays words and validates input while a game run
   assert.match(move.replies[0].text, /played "cat"/);
 
   const invalid = makeCtx(games, { args: ['no'], argsText: 'no' });
-  await assert.rejects(() => wordchainCommand.execute(invalid.ctx), CommandError);
+  await assert.rejects(() => wordchainCommand.execute(invalid.ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.equal(error.message, 'Reply with a single 3–32 letter word, or join to enter the game.');
+    return true;
+  });
 
   const spectator = makeCtx(games, { args: ['tree'], argsText: 'tree', senderJid: SPECTATOR });
-  await assert.rejects(() => wordchainCommand.execute(spectator.ctx), CommandError);
+  await assert.rejects(() => wordchainCommand.execute(spectator.ctx), (error) => {
+    assert.ok(error instanceof CommandError);
+    assert.notEqual(error.code, 'COMMAND_USAGE');
+    return true;
+  });
   assert.equal(session.data.lastWord, 'cat');
   assert.equal(games.get(GROUP), session);
 });

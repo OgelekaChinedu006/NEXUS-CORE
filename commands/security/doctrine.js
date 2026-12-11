@@ -1,5 +1,5 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { CommandError, parseAmount } from '../../lib/helpers.js';
+import { CommandError, commandUsageError, parseAmount } from '../../lib/helpers.js';
 
 export default {
   name: 'doctrine',
@@ -35,7 +35,7 @@ export default {
     }
 
     const limit = parseAmount(action, { min: 2, max: 10 });
-    if (!limit) throw new CommandError('The warning limit must be a whole number from 2 to 10.');
+    if (!limit) throw commandUsageError('The warning limit must be a whole number from 2 to 10.');
     ctx.db.updateGroup(ctx.chatJid, { max_warnings: limit });
     ctx.db.logModeration(ctx.chatJid, 'doctrine-set', null, ctx.senderJid, `Warning limit set to ${limit}`);
     await ctx.reply(

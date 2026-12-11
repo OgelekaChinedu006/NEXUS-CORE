@@ -1,4 +1,4 @@
-import { CommandError } from '../../lib/helpers.js';
+import { CommandError, commandUsageError } from '../../lib/helpers.js';
 import {
   describeHangmanStart,
   describeHangmanStatus,
@@ -37,7 +37,7 @@ export default {
 
       const letter = parseHangmanLetter(ctx.args[0]);
       if (letter === null) {
-        throw new CommandError('Name a single letter A–Z.');
+        throw commandUsageError('Name a single letter A–Z.');
       }
       const outcome = processHangman(session, letter, ctx.senderJid);
       if (outcome) {

@@ -1,10 +1,10 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { CommandError } from '../../lib/helpers.js';
+import { commandUsageError } from '../../lib/helpers.js';
 
-function validPrefix(value) {
+function validPrefix(value, ctx) {
   const prefix = String(value || '').trim();
   if (!prefix || prefix.length > 3 || /\s/.test(prefix)) {
-    throw new CommandError('A prefix must be 1-3 non-space characters.');
+    throw commandUsageError('A prefix must be 1-3 non-space characters.');
   }
   return prefix;
 }
@@ -46,7 +46,7 @@ export default {
         await ctx.reply(fullFrame('⚡ REGIME', ['The global prefix returned to its default.']));
         return;
       }
-      const prefix = validPrefix(ctx.args[1]);
+      const prefix = validPrefix(ctx.args[1], ctx);
       ctx.db.setSetting('prefix', prefix);
       ctx.db.logAudit(ctx.senderJid, 'regime-prefix', null, prefix);
       await ctx.reply(
@@ -58,6 +58,6 @@ export default {
       return;
     }
 
-    throw new CommandError('Use status, prefix <value> or prefix reset.');
+    throw commandUsageError('Use status, prefix <value> or prefix reset.');
   },
 };

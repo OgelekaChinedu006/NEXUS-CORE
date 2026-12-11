@@ -247,6 +247,7 @@ test('text identity commands require a prompt and do not call the service', asyn
       () => loaded.get(identity.name).execute(ctx),
       (error) => {
         assert.equal(error instanceof CommandError, true);
+        assert.equal(error.code, 'COMMAND_USAGE');
         assert.match(error.message, identity.empty);
         assert.equal(error.message.includes(IDENTITY_SIGNATURES[identity.name]), false);
         return true;
@@ -267,6 +268,7 @@ test('text identity commands reject a missing service without inventing an answe
       () => loaded.get(identity.name).execute(ctx),
       (error) => {
         assert.equal(error instanceof CommandError, true);
+        assert.equal(error.code, 'COMMAND_ERROR');
         assert.match(error.message, identity.missing);
         assert.equal(error.message.includes(IDENTITY_SIGNATURES[identity.name]), false);
         return true;
@@ -275,6 +277,27 @@ test('text identity commands reject a missing service without inventing an answe
     assert.equal(replies.length, 0);
     assert.equal(contents.length, 0);
   }
+});
+
+test('text identity provider errors remain execution failures', async () => {
+  const loaded = await registry();
+  const { ctx } = context({
+    args: ['hello'],
+    argsText: 'hello',
+    services: {
+      ai: {
+        async chat() {
+          throw new CommandError('provider unavailable');
+        },
+      },
+    },
+  });
+
+  await assert.rejects(() => loaded.get('akasha').execute(ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_ERROR');
+    assert.match(error.message, /provider unavailable/);
+    return true;
+  });
 });
 
 test('text identity commands pass the prompt and send image plus quoted signature', async () => {
@@ -446,7 +469,11 @@ test('empty AI answers are rejected without a signature', async () => {
 test('isis empty prompt presents the identity image and usage', async () => {
   const loaded = await registry();
   const calls = [];
+  let usageMarked = false;
   const { ctx, contents, replies } = context({
+    markUsage: () => {
+      usageMarked = true;
+    },
     services: {
       isis: {
         async generate(payload) {
@@ -464,6 +491,7 @@ test('isis empty prompt presents the identity image and usage', async () => {
   await loaded.get('isis').execute(ctx);
 
   assert.deepEqual(calls, []);
+  assert.equal(usageMarked, true);
   assert.equal(replies.length, 0);
   assert.equal(contents.length, 1);
   assert.equal(contents[0].content.image.url, IDENTITY_ASSETS.isis);
@@ -579,6 +607,10 @@ test('isis generation and search errors send the identity image with a graceful 
   const emptySearch = context({
     args: ['search'],
     argsText: 'search',
+    markUsageCalls: 0,
+    markUsage() {
+      this.markUsageCalls += 1;
+    },
     services: {
       isis: {
         async search({ query }) {
@@ -593,6 +625,7 @@ test('isis generation and search errors send the identity image with a graceful 
   });
   await loaded.get('isis').execute(emptySearch.ctx);
   assertIsisFallback(emptySearch.contents, emptySearch.replies, /requires a search query/i);
+  assert.equal(emptySearch.ctx.markUsageCalls, 1);
 
   const failed = context({
     args: ['storm'],

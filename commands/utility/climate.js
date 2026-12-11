@@ -1,5 +1,5 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { CommandError } from '../../lib/helpers.js';
+import { CommandError, commandUsageError } from '../../lib/helpers.js';
 
 export default {
   name: 'climate',
@@ -11,7 +11,7 @@ export default {
   cooldownMs: 10000,
   async execute(ctx) {
     const place = ctx.argsText.slice(0, 120);
-    if (!place) throw new CommandError('Name a place whose climate you want to read.');
+    if (!place) throw commandUsageError('Name a place whose climate you want to read.');
     if (!ctx.services.weather) throw new CommandError('The climate spirits are not bound to this vessel.');
 
     const reading = await ctx.services.weather.current(place);

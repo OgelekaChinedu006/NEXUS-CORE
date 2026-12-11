@@ -1,5 +1,6 @@
 import {
   CommandError,
+  commandUsageError,
   isGroupJid,
   isUserJid,
   normalizeJid,
@@ -43,26 +44,26 @@ async function resolvePhoneFromLid(ctx, lidJid) {
 }
 
 export async function resolveVV3Recipients(ctx) {
-  if (!ctx?.mentions) throw new CommandError(NO_RECIPIENTS);
-  if (!Array.isArray(ctx.mentions)) throw new CommandError(INVALID_RECIPIENT);
+  if (!ctx?.mentions) throw commandUsageError(NO_RECIPIENTS);
+  if (!Array.isArray(ctx.mentions)) throw commandUsageError(INVALID_RECIPIENT);
 
   const normalizedMentions = [];
   for (const mention of ctx.mentions) {
     const normalized = normalizeJid(mention);
-    if (!normalized) throw new CommandError(INVALID_RECIPIENT);
+    if (!normalized) throw commandUsageError(INVALID_RECIPIENT);
     if (normalized.endsWith('@broadcast') || isGroupJid(normalized)) {
-      throw new CommandError(INVALID_RECIPIENT);
+      throw commandUsageError(INVALID_RECIPIENT);
     }
-    if (!isUserJid(normalized)) throw new CommandError(INVALID_RECIPIENT);
+    if (!isUserJid(normalized)) throw commandUsageError(INVALID_RECIPIENT);
     if (!normalizedMentions.includes(normalized)) normalizedMentions.push(normalized);
   }
 
-  if (normalizedMentions.length === 0) throw new CommandError(NO_RECIPIENTS);
+  if (normalizedMentions.length === 0) throw commandUsageError(NO_RECIPIENTS);
 
   const recipients = [];
   for (const mention of normalizedMentions) {
     const participant = findParticipant(ctx.groupMeta, mention);
-    if (!participant) throw new CommandError(INVALID_RECIPIENT);
+    if (!participant) throw commandUsageError(INVALID_RECIPIENT);
 
     let recipient = null;
     if (mention.endsWith('@s.whatsapp.net')) {
@@ -73,15 +74,15 @@ export async function resolveVV3Recipients(ctx) {
     }
 
     if (!recipient || !isUserJid(recipient) || recipient.endsWith('@lid')) {
-      throw new CommandError(INVALID_RECIPIENT);
+      throw commandUsageError(INVALID_RECIPIENT);
     }
     if (recipient.endsWith('@broadcast') || isGroupJid(recipient)) {
-      throw new CommandError(INVALID_RECIPIENT);
+      throw commandUsageError(INVALID_RECIPIENT);
     }
     if (!recipients.includes(recipient)) recipients.push(recipient);
   }
 
-  if (recipients.length > MAX_RECIPIENTS) throw new CommandError(TOO_MANY);
+  if (recipients.length > MAX_RECIPIENTS) throw commandUsageError(TOO_MANY);
   return recipients;
 }
 
@@ -126,7 +127,12 @@ export default {
     }
 
     const recipients = await resolveVV3Recipients(ctx);
-    requireQuotedViewOnce(ctx);
+    try {
+      requireQuotedViewOnce(ctx);
+    } catch (error) {
+      if (error instanceof CommandError) throw commandUsageError(error.message);
+      throw error;
+    }
 
     const recovered = await recoverQuotedViewOnce(ctx);
     const content = toSendContent(recovered);

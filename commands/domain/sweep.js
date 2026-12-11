@@ -1,6 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { fullFrame } from '../../lib/formatter.js';
-import { CommandError, displayMention, formatDuration, formatTimestamp, normalizeJid, truncate } from '../../lib/helpers.js';
+import {
+  CommandError,
+  commandUsageError,
+  displayMention,
+  formatDuration,
+  formatTimestamp,
+  normalizeJid,
+  truncate,
+} from '../../lib/helpers.js';
 import { moderationParticipant } from '../../lib/command-utils.js';
 import { identityJids, participantAliases } from '../../lib/identity.js';
 import { parseDuration } from '../../lib/duration.js';
@@ -8,6 +16,7 @@ import { deleteRuneMessage } from '../../lib/rune-engine.js';
 
 const MAX_SWEEP_SECONDS = 24 * 60 * 60;
 const CONFIRMATION_TTL_MS = 60 * 1000;
+const MAX_SWEEP_CONFIRMATIONS = 500;
 const CONFIRMATION_THRESHOLD = 20;
 const DURATION_ERROR = 'Duration must be a positive whole number followed by s, m, or h (maximum 24 hours).';
 const USAGE_ERROR = 'Use: !sweep <@user> <duration>, or !sweep confirm <token> <@user>.';
@@ -20,17 +29,34 @@ function pruneConfirmations(confirmations, now = Date.now(), keepToken = null) {
 
 function resolveTarget(ctx) {
   if ((ctx.targetJids || []).length > 1) {
-    throw new CommandError('Sweep one group participant at a time.');
+    throw commandUsageError('Sweep one group participant at a time.');
+  }
+  if (!ctx.targetJid) {
+    throw commandUsageError('Mention the target, reply to their message, or pass their WhatsApp JID.');
   }
 
-  const targetJid = moderationParticipant(ctx);
+  let targetJid;
+  try {
+    targetJid = moderationParticipant(ctx);
+  } catch (error) {
+    if (
+      error instanceof CommandError
+      && [
+        'That soul cannot be identified. Mention or reply to a real member.',
+        'That soul is not a current participant in this domain.',
+      ].includes(error.message)
+    ) {
+      throw commandUsageError(error.message);
+    }
+    throw error;
+  }
   const targetInput = normalizeJid(ctx.targetJid);
   const matchingParticipants = (ctx.groupMeta?.participants || []).filter((participant) => {
     if (typeof participant === 'string') return normalizeJid(participant) === targetInput;
     return participantAliases(participant).includes(targetInput);
   });
   if (matchingParticipants.length > 1) {
-    throw new CommandError('That target identity matches multiple group participants and is ambiguous.');
+    throw commandUsageError('That target identity matches multiple group participants and is ambiguous.');
   }
   return targetJid;
 }
@@ -41,7 +67,7 @@ function targetDuration(ctx) {
   const args = Array.isArray(ctx.args) ? ctx.args : [];
   const mentionTokens = args.filter((token) => String(token).startsWith('@'));
   if (mentionTokens.length > (ctx.mentions || []).length) {
-    throw new CommandError('Mention one group participant, or reply to their message.');
+    throw commandUsageError('Mention one group participant, or reply to their message.');
   }
 
   const remaining = args.filter((token) => {
@@ -50,15 +76,23 @@ function targetDuration(ctx) {
     const jid = normalizeJid(value);
     return !jid || !targetIds.includes(jid);
   });
-  if (remaining.length !== 1) throw new CommandError(USAGE_ERROR);
+  if (remaining.length !== 1) throw commandUsageError(USAGE_ERROR);
+
+  let durationSeconds;
+  try {
+    durationSeconds = parseDuration(remaining[0], {
+      maxSeconds: MAX_SWEEP_SECONDS,
+      errorMessage: DURATION_ERROR,
+    });
+  } catch (error) {
+    if (error instanceof CommandError) throw commandUsageError(error.message);
+    throw error;
+  }
 
   return {
     targetJid,
     targetIds,
-    durationSeconds: parseDuration(remaining[0], {
-      maxSeconds: MAX_SWEEP_SECONDS,
-      errorMessage: DURATION_ERROR,
-    }),
+    durationSeconds,
   };
 }
 
@@ -208,25 +242,25 @@ async function performDeletions(ctx, snapshot) {
 async function confirmSweep(ctx, confirmations) {
   const args = Array.isArray(ctx.args) ? ctx.args : [];
   if (args.length !== 3 || String(args[0]).toLowerCase() !== 'confirm') {
-    throw new CommandError(USAGE_ERROR);
+    throw commandUsageError(USAGE_ERROR);
   }
   const token = String(args[1]);
   const confirmation = confirmations.get(token);
-  if (!confirmation) throw new CommandError('That sweep confirmation is invalid or has already been used.');
+  if (!confirmation) throw commandUsageError('That sweep confirmation is invalid or has already been used.');
   if (confirmation.expiresAt <= Date.now()) {
     confirmations.delete(token);
-    throw new CommandError('That sweep confirmation expired. Run sweep again to preview the current history.');
+    throw commandUsageError('That sweep confirmation expired. Run sweep again to preview the current history.');
   }
   if (confirmation.groupJid !== ctx.chatJid || confirmation.actorJid !== ctx.senderJid) {
     throw new CommandError('That sweep confirmation belongs to another group or administrator.');
   }
 
   if ((ctx.targetJids || []).length !== 1) {
-    throw new CommandError('Confirm the preview for the same group participant.');
+    throw commandUsageError('Confirm the preview for the same group participant.');
   }
   const targetJid = resolveTarget(ctx);
   if (targetJid !== confirmation.targetJid) {
-    throw new CommandError('That confirmation is bound to a different participant.');
+    throw commandUsageError('That confirmation is bound to a different participant.');
   }
   const targetIds = identityJids(ctx.groupMeta, targetJid);
 
@@ -282,6 +316,9 @@ export default {
 
     if (snapshot.usable.length > CONFIRMATION_THRESHOLD) {
       const token = randomUUID();
+      while (confirmations.size >= MAX_SWEEP_CONFIRMATIONS) {
+        confirmations.delete(confirmations.keys().next().value);
+      }
       confirmations.set(token, {
         groupJid: ctx.chatJid,
         actorJid: ctx.senderJid,

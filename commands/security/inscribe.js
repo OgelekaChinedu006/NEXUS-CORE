@@ -11,6 +11,7 @@ export default {
   async execute(ctx) {
     const raw = ctx.argsText;
     if (!raw) {
+      ctx.markUsage?.();
       await ctx.reply(
         fullFrame('🖋 INSCRIBE', [
           'Provide the rite text, or use reset to restore the King\'s default.',

@@ -192,11 +192,19 @@ test('sweep accepts seconds, minutes and hours durations', async (t) => {
 test('sweep rejects multiple, missing, ambiguous and protected targets', async (t) => {
   const { ctx } = setup(t);
   requestContext(ctx, { targetJids: [MEMBER, OTHER_MEMBER] });
-  await assert.rejects(() => sweepCommand.execute(ctx), /one group participant/i);
+  await assert.rejects(() => sweepCommand.execute(ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /one group participant/i);
+    return true;
+  });
 
   const missing = setup(t);
   requestContext(missing.ctx, { targetJid: null, targetJids: [], args: ['30m'], mentions: [] });
-  await assert.rejects(() => sweepCommand.execute(missing.ctx), /Mention the target|reply to their message/i);
+  await assert.rejects(() => sweepCommand.execute(missing.ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /Mention the target|reply to their message/i);
+    return true;
+  });
 
   const notParticipant = setup(t);
   requestContext(notParticipant.ctx, {
@@ -205,7 +213,11 @@ test('sweep rejects multiple, missing, ambiguous and protected targets', async (
     targetJids: ['outsider@s.whatsapp.net'],
     mentions: [],
   });
-  await assert.rejects(() => sweepCommand.execute(notParticipant.ctx), /not a current participant/i);
+  await assert.rejects(() => sweepCommand.execute(notParticipant.ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /not a current participant/i);
+    return true;
+  });
 
   const ambiguous = setup(t, {
     groupMeta: {
@@ -216,7 +228,11 @@ test('sweep rejects multiple, missing, ambiguous and protected targets', async (
       ],
     },
   });
-  await assert.rejects(() => sweepCommand.execute(ambiguous.ctx), /ambiguous/i);
+  await assert.rejects(() => sweepCommand.execute(ambiguous.ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /ambiguous/i);
+    return true;
+  });
 
   for (const protectedTarget of [ADMIN, BOT, OWNER, CREATOR]) {
     const fixture = setup(t);
@@ -226,19 +242,60 @@ test('sweep rejects multiple, missing, ambiguous and protected targets', async (
       targetJids: [protectedTarget],
       mentions: [],
     });
-    await assert.rejects(() => sweepCommand.execute(fixture.ctx));
+    await assert.rejects(() => sweepCommand.execute(fixture.ctx), (error) => {
+      assert.notEqual(error.code, 'COMMAND_USAGE');
+      return true;
+    });
   }
 });
 
 test('sweep rejects invalid duration and accepts exactly 24 hours', async (t) => {
   const invalid = setup(t);
   requestContext(invalid.ctx, { args: ['@111', '24h1m'] });
+  await assert.rejects(() => sweepCommand.execute(invalid.ctx), {
+    code: 'COMMAND_USAGE',
+  });
   await assert.rejects(() => sweepCommand.execute(invalid.ctx), /maximum 24 hours/i);
 
   const maximum = setup(t);
   requestContext(maximum.ctx, { args: ['@111', '24h'] });
   await sweepCommand.execute(maximum.ctx);
   assert.match(maximum.replies[0].text, /REQUESTED WINDOW: 1d/);
+});
+
+test('sweep missing target or duration uses the usage outcome', async (t) => {
+  const missingTarget = setup(t);
+  requestContext(missingTarget.ctx, {
+    args: ['30m'],
+    targetJid: null,
+    targetJids: [],
+    mentions: [],
+  });
+  await assert.rejects(() => sweepCommand.execute(missingTarget.ctx), {
+    code: 'COMMAND_USAGE',
+  });
+
+  const missingDuration = setup(t);
+  requestContext(missingDuration.ctx, {
+    args: ['@111'],
+    targetJid: MEMBER,
+    targetJids: [MEMBER],
+    mentions: [MEMBER],
+  });
+  await assert.rejects(() => sweepCommand.execute(missingDuration.ctx), {
+    code: 'COMMAND_USAGE',
+  });
+
+  const malformedConfirmation = setup(t);
+  requestContext(malformedConfirmation.ctx, {
+    args: ['confirm'],
+    targetJid: null,
+    targetJids: [],
+    mentions: [],
+  });
+  await assert.rejects(() => sweepCommand.execute(malformedConfirmation.ctx), {
+    code: 'COMMAND_USAGE',
+  });
 });
 
 test('sweep isolates history by group and participant identity aliases', async (t) => {
@@ -359,6 +416,21 @@ test('sweep confirmation expires after its deadline', async (t) => {
     mentions: [MEMBER],
   });
   await assert.rejects(() => sweepCommand.execute(ctx), /expired/i);
+});
+
+test('sweep confirmation storage stays bounded and keeps the newest preview', async (t) => {
+  const { ctx, db, replies } = setup(t);
+  for (let index = 0; index < 21; index += 1) seed(db, { id: `CAP-${index}` });
+  for (let index = 0; index < 500; index += 1) {
+    ctx.sweepConfirmations.set(`old-${index}`, { expiresAt: Date.now() + 60_000 });
+  }
+
+  await sweepCommand.execute(ctx);
+
+  assert.equal(ctx.sweepConfirmations.size, 500);
+  const token = extractToken(replies[0].text);
+  assert.equal(ctx.sweepConfirmations.has(token), true);
+  assert.equal(ctx.sweepConfirmations.has('old-0'), false);
 });
 
 test('sweep confirmation rejects a changed result fingerprint', async (t) => {

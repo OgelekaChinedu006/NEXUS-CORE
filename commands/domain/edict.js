@@ -12,6 +12,7 @@ export default {
   async execute(ctx) {
     const message = sanitizeField(ctx.argsText, 2000);
     if (!message) {
+      ctx.markUsage?.();
       await ctx.reply(fullFrame('☠️ EMPTY EDICT', ['Speak the words you want the domain to hear.']));
       return;
     }

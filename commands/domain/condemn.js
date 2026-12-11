@@ -1,5 +1,5 @@
 import { compactFrame } from '../../lib/formatter.js';
-import { cleanReason, moderationTarget } from '../../lib/command-utils.js';
+import { cleanReason, moderationParticipant } from '../../lib/command-utils.js';
 import { warnUser } from '../../lib/moderation.js';
 
 export default {
@@ -10,7 +10,7 @@ export default {
   usage: 'condemn <@user> [reason]',
   permissions: ['admin', 'botAdmin'],
   async execute(ctx) {
-    const target = moderationTarget(ctx);
+    const target = moderationParticipant(ctx);
     const reason = cleanReason(ctx.argsText);
     const result = await warnUser({
       db: ctx.db,

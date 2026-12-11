@@ -1,5 +1,11 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { CommandError, normalizeJid, parseAmount, toUserJid } from '../../lib/helpers.js';
+import {
+  CommandError,
+  commandUsageError,
+  normalizeJid,
+  parseAmount,
+  toUserJid,
+} from '../../lib/helpers.js';
 
 export default {
   name: 'transfer',
@@ -11,11 +17,11 @@ export default {
   cooldownMs: 5000,
   async execute(ctx) {
     const target = normalizeJid(ctx.targetJid || toUserJid(ctx.args[1]));
-    if (!target) throw new CommandError('Mention the receiving soul, reply to them, or pass their JID.');
-    if (target === ctx.senderJid) throw new CommandError('You cannot transfer wealth to yourself.');
+    if (!target) throw commandUsageError('Mention the receiving soul, reply to them, or pass their JID.');
+    if (target === ctx.senderJid) throw commandUsageError('You cannot transfer wealth to yourself.');
 
     const amount = parseAmount(ctx.args.at(-1), { min: 10, max: 1_000_000 });
-    if (!amount) throw new CommandError('Name an amount between 10 and 1,000,000.');
+    if (!amount) throw commandUsageError('Name an amount between 10 and 1,000,000.');
 
     const account = ctx.db.ensureEconomy(ctx.senderJid);
     if (account.balance < amount) {

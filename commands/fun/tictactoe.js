@@ -1,4 +1,4 @@
-import { CommandError } from '../../lib/helpers.js';
+import { CommandError, commandUsageError } from '../../lib/helpers.js';
 import {
   describeTicTacToeStart,
   describeTicTacToeStatus,
@@ -57,7 +57,7 @@ export default {
       }
 
       const cell = parseMove(ctx.args[0]);
-      if (cell === null) throw new CommandError('Choose a cell number from 1 to 9.');
+      if (cell === null) throw commandUsageError('Choose a cell number from 1 to 9.');
 
       const outcome = processMove(session, cell, ctx.senderJid, { groupMeta: ctx.groupMeta });
       if (!outcome) {

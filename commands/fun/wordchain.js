@@ -1,4 +1,4 @@
-import { CommandError } from '../../lib/helpers.js';
+import { CommandError, commandUsageError } from '../../lib/helpers.js';
 import {
   describeWordChainStart,
   describeWordChainStatus,
@@ -37,7 +37,7 @@ export default {
 
       const word = parseWord(ctx.args[0]);
       if (word === null) {
-        throw new CommandError('Reply with a single 3–32 letter word, or join to enter the game.');
+        throw commandUsageError('Reply with a single 3–32 letter word, or join to enter the game.');
       }
 
       const outcome = processWord(session, word, ctx.senderJid, { groupMeta: ctx.groupMeta });

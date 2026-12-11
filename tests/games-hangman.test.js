@@ -438,7 +438,11 @@ test('!hangman rejects invalid guesses without consuming a miss', async () => {
   const { games, session } = setup();
   for (const arg of ['ab', 'apple', '1', 'a!', '']) {
     const { ctx } = makeCtx(games, { args: [arg], argsText: arg });
-    await assert.rejects(() => hangman.execute(ctx), CommandError, arg);
+    await assert.rejects(() => hangman.execute(ctx), (error) => {
+      assert.equal(error.code, 'COMMAND_USAGE', arg);
+      assert.equal(error.message, 'Name a single letter A–Z.');
+      return true;
+    });
   }
   assert.equal(session.data.attempts, 0);
   assert.equal(session.data.guessed.size, 0);

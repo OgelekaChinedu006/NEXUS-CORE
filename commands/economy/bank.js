@@ -1,5 +1,5 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { CommandError, parseAmount } from '../../lib/helpers.js';
+import { CommandError, commandUsageError, parseAmount } from '../../lib/helpers.js';
 
 function bankLines(account) {
   return [
@@ -34,7 +34,7 @@ export default {
       action = first;
       rawAmount = ctx.args[1];
     } else if (first && first !== 'status' && first !== 'balance') {
-      throw new CommandError(
+      throw commandUsageError(
         `Use ${ctx.prefix}bank, ${ctx.prefix}bank deposit <amount>, or ${ctx.prefix}bank withdraw <amount>.`,
       );
     }
@@ -46,7 +46,7 @@ export default {
     }
 
     const amount = parseAmount(rawAmount, { min: 1, max: 1_000_000 });
-    if (!amount) throw new CommandError('Name an amount between 1 and 1,000,000.');
+    if (!amount) throw commandUsageError('Name an amount between 1 and 1,000,000.');
 
     const account = ctx.db.ensureEconomy(ctx.senderJid);
     if (action === 'deposit') {

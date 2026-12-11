@@ -1,5 +1,5 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { CommandError } from '../../lib/helpers.js';
+import { commandUsageError } from '../../lib/helpers.js';
 import {
   ECHO_USAGE,
   deliverEcho,
@@ -20,6 +20,7 @@ export default {
   async execute(ctx) {
     const requested = String(ctx.args[0] || '').trim().toLowerCase();
     if (!requested) {
+      ctx.markUsage?.();
       await ctx.reply(
         fullFrame('☥ ECHO', [
           'Retrieve a viewed status. Quoted first; otherwise the latest cached view.',
@@ -35,7 +36,7 @@ export default {
     }
 
     const mode = parseEchoMode(requested);
-    if (!mode) throw new CommandError(ECHO_USAGE);
+    if (!mode) throw commandUsageError(ECHO_USAGE);
     if (mode === 'soul') resolveOwnerDestination(ctx);
     const recovered = await recoverViewedStatus(ctx);
     await deliverEcho(ctx, mode, recovered);

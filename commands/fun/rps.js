@@ -1,5 +1,5 @@
 import { compactFrame } from '../../lib/formatter.js';
-import { CommandError, displayMention, pick } from '../../lib/helpers.js';
+import { commandUsageError, displayMention, pick } from '../../lib/helpers.js';
 
 const CHOICES = ['rock', 'paper', 'scissors'];
 const EMOJI = { rock: '✊', paper: '✋', scissors: '✌️' };
@@ -23,7 +23,7 @@ export default {
   async execute(ctx) {
     const player = parseChoice(ctx.args[0]);
     if (!player) {
-      throw new CommandError(`Choose rock, paper or scissors. Usage: ${ctx.prefix}rps <rock|paper|scissors>`);
+      throw commandUsageError(`Choose rock, paper or scissors. Usage: ${ctx.prefix}rps <rock|paper|scissors>`);
     }
 
     const bot = pick(CHOICES);

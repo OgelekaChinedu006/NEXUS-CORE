@@ -1,5 +1,5 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { CommandError, truncate } from '../../lib/helpers.js';
+import { CommandError, commandUsageError, truncate } from '../../lib/helpers.js';
 
 const LANGUAGE = /^(auto|[a-z]{2,3}(?:-[a-z]{2,4})?)$/i;
 
@@ -16,7 +16,7 @@ export default {
       throw new CommandError('The translation spirits are not bound to this vessel.');
     }
     if (ctx.args.length < 2) {
-      throw new CommandError('Use: lingua <from> <to> <text>, or lingua <to> <text> for auto-detection.');
+      throw commandUsageError('Use: lingua <from> <to> <text>, or lingua <to> <text> for auto-detection.');
     }
 
     let source = 'auto';
@@ -32,7 +32,7 @@ export default {
     }
 
     if (!LANGUAGE.test(target) || target === 'auto') {
-      throw new CommandError('Name a valid target language, for example: en, es, fr, pt-BR.');
+      throw commandUsageError('Name a valid target language, for example: en, es, fr, pt-BR.');
     }
 
     const result = await ctx.services.translation.translate({ text, source, target });

@@ -1,6 +1,7 @@
 import { fullFrame } from '../../lib/formatter.js';
 import {
   CommandError,
+  commandUsageError,
   displayMention,
   formatDuration,
   normalizeJid,
@@ -14,7 +15,7 @@ function durationArgument(ctx, targetJid) {
   const args = Array.isArray(ctx.args) ? ctx.args : [];
   const mentionTokens = args.filter((token) => String(token).startsWith('@'));
   if (mentionTokens.length > (ctx.mentions || []).length) {
-    throw new CommandError('Mention one group participant, or reply to their message.');
+    throw commandUsageError('Mention one group participant, or reply to their message.');
   }
 
   const targetIds = new Set([targetJid, ...identityJids(ctx.groupMeta, targetJid)]);
@@ -26,9 +27,32 @@ function durationArgument(ctx, targetJid) {
   });
 
   if (remaining.length > 1) {
-    throw new CommandError(`Use: ${ctx.prefix}silence @user [30s|30m|2h].`);
+    throw commandUsageError(`Use: ${ctx.prefix}silence @user [30s|30m|2h].`);
   }
-  return remaining.length ? parseDuration(remaining[0]) : null;
+  if (!remaining.length) return null;
+  try {
+    return parseDuration(remaining[0]);
+  } catch (error) {
+    if (error instanceof CommandError) throw commandUsageError(error.message);
+    throw error;
+  }
+}
+
+function resolveParticipant(ctx) {
+  try {
+    return moderationParticipant(ctx);
+  } catch (error) {
+    if (
+      error instanceof CommandError
+      && [
+        'That soul cannot be identified. Mention or reply to a real member.',
+        'That soul is not a current participant in this domain.',
+      ].includes(error.message)
+    ) {
+      throw commandUsageError(error.message);
+    }
+    throw error;
+  }
 }
 
 export default {
@@ -41,7 +65,7 @@ export default {
   async execute(ctx) {
     if (!ctx.targetJid) {
       if ((ctx.args || []).length || String(ctx.argsText || '').trim()) {
-        throw new CommandError('Mention a group participant, reply to their message, or provide their WhatsApp JID.');
+        throw commandUsageError('Mention a group participant, reply to their message, or provide their WhatsApp JID.');
       }
       try {
         await ctx.sock.groupSettingUpdate(ctx.chatJid, 'announcement');
@@ -59,9 +83,9 @@ export default {
     }
 
     if ((ctx.targetJids || []).length > 1) {
-      throw new CommandError('Silence one group participant at a time.');
+      throw commandUsageError('Silence one group participant at a time.');
     }
-    const targetJid = moderationParticipant(ctx);
+    const targetJid = resolveParticipant(ctx);
     const durationSeconds = durationArgument(ctx, targetJid);
     const createdAt = nowSeconds();
     const expiresAt = durationSeconds === null ? null : createdAt + durationSeconds;

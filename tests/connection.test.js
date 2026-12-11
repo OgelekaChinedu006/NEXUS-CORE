@@ -431,6 +431,123 @@ test('ConnectionManager waits for pending credential writes before stopping', as
   assert.equal(stopped, true);
 });
 
+test('ConnectionManager serializes credential writes and continues after a rejected write', async () => {
+  const logger = createCapturingLogger();
+  const manager = createTestManager({ logger });
+  const events = [];
+  let releaseFirst;
+  const gate = new Promise((resolve) => { releaseFirst = resolve; });
+  const first = manager._trackCredentialWrite(async () => {
+    events.push('first-start');
+    await gate;
+    events.push('first-finish');
+  });
+  const second = manager._trackCredentialWrite(async () => {
+    events.push('second-start');
+    throw new Error('credential write failed');
+  });
+  const third = manager._trackCredentialWrite(async () => {
+    events.push('third-start');
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(events, ['first-start']);
+  releaseFirst();
+  await Promise.all([first, second, third]);
+  assert.deepEqual(events, ['first-start', 'first-finish', 'second-start', 'third-start']);
+  assert.match(logger.errors.join('\n'), /Authentication credential save failed: credential write failed/);
+  assert.equal(manager.pendingCredentialWrites.size, 0);
+  await manager.stop();
+});
+
+test('credential admission closes at shutdown and admitted writes drain deterministically', async () => {
+  const manager = createTestManager();
+  let releaseFirst;
+  let releaseSecond;
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  const secondGate = new Promise((resolve) => { releaseSecond = resolve; });
+
+  const first = manager._trackCredentialWrite(() => firstGate);
+  const second = manager._trackCredentialWrite(() => secondGate);
+  await Promise.resolve();
+
+  const stopping = manager.stop();
+  const lateWrite = manager._trackCredentialWrite(() => {
+    throw new Error('late credential write must not run');
+  });
+  await lateWrite;
+
+  let stopped = false;
+  void stopping.then(() => { stopped = true; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(stopped, false);
+  assert.equal(manager.pendingCredentialWrites.size, 2);
+
+  releaseFirst();
+  await Promise.resolve();
+  assert.equal(stopped, false);
+  releaseSecond();
+  await Promise.all([first, second, stopping]);
+  assert.equal(stopped, true);
+  assert.equal(manager.pendingCredentialWrites.size, 0);
+  assert.equal(manager.credentialWriteAdmissionClosed, true);
+});
+
+test('shutdown retains the instance lock and database until pending credential writes finish', async () => {
+  const manager = createTestManager();
+  const socket = createFakeSocket();
+  manager.socket = socket;
+  let releaseWrite;
+  const writeGate = new Promise((resolve) => { releaseWrite = resolve; });
+  manager._trackCredentialWrite(() => writeGate);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const completed = [];
+  const shutdown = runShutdownOperations({
+    signal: 'SIGTERM',
+    handler: { async shutdown() { completed.push('handler'); } },
+    connection: manager,
+    closeDatabase() { completed.push('database'); },
+    releaseLock() { completed.push('lock'); },
+    logger: createLogger({ level: 'silent' }),
+    exit() { completed.push('exit'); },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(completed, ['handler']);
+  releaseWrite();
+  await shutdown;
+  assert.deepEqual(completed, ['handler', 'database', 'lock', 'exit']);
+  assert.equal(socket.endCalls, 1);
+});
+
+test('ConnectionManager bounds a stalled owner notification and repeated stop stays idempotent', async () => {
+  const logger = createCapturingLogger();
+  const manager = createTestManager({ logger, ownerNotifyTimeoutMs: 10 });
+  const socket = createFakeSocket();
+  manager.socket = socket;
+  let releaseNotify;
+  manager._ownerNotifyPromise = new Promise((resolve) => { releaseNotify = resolve; });
+
+  await Promise.all([manager.stop(), manager.stop()]);
+  assert.equal(socket.endCalls, 1);
+  assert.match(logger.warnings.join('\n'), /notification did not settle within 10ms/);
+  releaseNotify();
+});
+
+test('ConnectionManager waits for a normal pending owner notification before ending its socket', async () => {
+  const manager = createTestManager({ ownerNotifyTimeoutMs: 1000 });
+  const socket = createFakeSocket();
+  manager.socket = socket;
+  let releaseNotify;
+  manager._ownerNotifyPromise = new Promise((resolve) => { releaseNotify = resolve; });
+
+  const stopping = manager.stop();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(socket.endCalls, 0);
+  releaseNotify();
+  await stopping;
+  assert.equal(socket.endCalls, 1);
+});
+
 test('ConnectionManager persists a version only after the socket opens', async () => {
   const sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-version-test-'));
   const manager = createTestManager({
@@ -700,6 +817,7 @@ function createTestManager(overrides = {}) {
     },
     logger: overrides.logger || createLogger({ level: 'silent' }),
     getCommandCount: overrides.getCommandCount ?? (() => 42),
+    ownerNotifyTimeoutMs: overrides.ownerNotifyTimeoutMs,
   });
 }
 
@@ -1098,13 +1216,18 @@ test('stop ends the current socket, clears timers, and is idempotent', async () 
   manager._setState('open');
   manager.reconnectTimer = setTimeout(() => {}, 60_000);
   manager.pairingTimer = setTimeout(() => {}, 60_000);
-  await manager.stop();
+  const first = manager.stop();
+  const concurrent = manager.stop();
+  assert.strictEqual(concurrent, first);
+  await first;
   assert.equal(socket.endCalls, 1);
   assert.equal(socket.removeAllListenersCalls, 1);
   assert.equal(manager.reconnectTimer, null);
   assert.equal(manager.pairingTimer, null);
   assert.equal(manager.state, 'closed');
-  await manager.stop();
+  const after = manager.stop();
+  assert.strictEqual(after, first);
+  await after;
   assert.equal(socket.endCalls, 1);
 });
 

@@ -27,6 +27,8 @@ import {
   canCrushRemove,
   classifyCall,
   createJoinTracker,
+  createPrefixFloodTracker,
+  CRUSH_REMOVAL_GUARD_TTL_MS,
   createSpamTracker,
   crushSignals,
   canDeleteIncomingContent,
@@ -894,6 +896,62 @@ test('crush zone requires join window plus two signals and validates targets', a
   });
   assert.equal(removed.removed, true);
   assert.deepEqual(sock.removed, [MEMBER]);
+});
+
+test('prefix flood pruning replaces buckets with only unexpired timestamps', () => {
+  const tracker = createPrefixFloodTracker({ windowMs: 100 });
+  tracker.record(GROUP, MEMBER, 1_000);
+  tracker.record(GROUP, MEMBER, 1_050);
+  tracker.record(GROUP, MEMBER, 1_200);
+  tracker.prune(1_250);
+
+  assert.equal(tracker.size, 1);
+  assert.deepEqual(tracker.get(GROUP, MEMBER, 1_250), [1_200]);
+  tracker.prune(1_301);
+  assert.equal(tracker.size, 0);
+});
+
+test('crush removal guard expires so later eligible removal can proceed', async () => {
+  const now = Date.now();
+  const signals = crushSignals({
+    text: '!attack',
+    mentions: Array.from({ length: 10 }, (_, index) => `${100 + index}@s.whatsapp.net`),
+    message: { groupInviteMessage: { groupJid: GROUP } },
+    prefixTimestamps: [now, now + 1, now + 2],
+  });
+  const sock = makeSocket();
+  const db = {
+    isOperator: () => false,
+    isAlly: () => false,
+    updateGroup() {},
+    logModeration() {},
+  };
+  const removalGuard = new Map();
+  const args = {
+    sock,
+    db,
+    logger,
+    groupJid: GROUP,
+    groupMeta: makeGroupMeta(),
+    botJid: BOT,
+    ownerJid: OWNER,
+    targetJid: MEMBER,
+    actorJid: BOT,
+    joinedAt: now,
+    signals,
+    removalGuard,
+  };
+
+  assert.equal((await applyBotCrushZone({ ...args, now })).removed, true);
+  assert.equal((await applyBotCrushZone({
+    ...args,
+    now: now + CRUSH_REMOVAL_GUARD_TTL_MS - 1,
+  })).reason, 'duplicate-removal');
+  assert.equal((await applyBotCrushZone({
+    ...args,
+    now: now + CRUSH_REMOVAL_GUARD_TTL_MS,
+  })).removed, true);
+  assert.equal(sock.removed.length, 2);
 });
 
 test('call mercy rejects without blocking; grace blocks only on the fourth qualifying call', async (t) => {
@@ -2042,6 +2100,55 @@ test('rune commands require admin in groups and sudo for call rune; reset is sco
   assert.match(helpText, /mercy\|grace\|exile/);
   assert.match(helpText, /Exile blocks immediately/);
   assert.doesNotMatch(helpText, /has no Exile mode/);
+});
+
+test('malformed rune configuration is usage and permission denial remains failure', async (t) => {
+  const db = freshDb(t);
+  db.ensureGroup(GROUP, 'Domain');
+  const invalidInputs = [
+    { rune: 'bot', args: ['reset'] },
+    { rune: 'link', args: ['reset'] },
+    { rune: 'link', args: ['punish', 'ban'] },
+    { rune: 'link', args: ['unsupported'] },
+    { rune: 'spam', args: ['flood'] },
+    { rune: 'spam', args: ['flood', '6abc'] },
+    { rune: 'spam', args: ['flood', '6', '999'] },
+  ];
+
+  for (const { rune, args } of invalidInputs) {
+    const { ctx } = runeCtx(db, { args });
+    await assert.rejects(() => executeRuneCommand(ctx, rune), (error) => {
+      assert.equal(error.code, 'COMMAND_USAGE', `${rune}: ${args.join(' ')}`);
+      return true;
+    });
+  }
+
+  const denied = runeCtx(db, { isAdmin: false, senderJid: MEMBER, args: ['unsupported'] });
+  await assert.rejects(() => executeRuneCommand(denied.ctx, 'link'), (error) => {
+    assert.equal(error.code, 'COMMAND_ERROR');
+    assert.match(error.message, /group admins/);
+    return true;
+  });
+});
+
+test('rune reset rejects non-user JIDs as usage without clearing state', async (t) => {
+  const db = freshDb(t);
+  db.ensureGroup(GROUP, 'Domain');
+  db.runes.incrementViolation(GROUP, MEMBER, 'link');
+  const resetViolation = db.runes.resetViolation.bind(db.runes);
+  let resetCalls = 0;
+  db.runes.resetViolation = (...args) => {
+    resetCalls += 1;
+    return resetViolation(...args);
+  };
+  const { ctx } = runeCtx(db, { args: ['reset', GROUP] });
+
+  await assert.rejects(() => executeRuneCommand(ctx, 'link'), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    return true;
+  });
+  assert.equal(resetCalls, 0);
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'link'), 1);
 });
 
 test('generic profanity warnings and lockdown remain independent of runes', async (t) => {

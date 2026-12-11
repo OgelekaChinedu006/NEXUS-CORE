@@ -183,3 +183,32 @@ test('message history pruning uses observed_at and persists across reopen', (t) 
     endSeconds: 1_699_000_001,
   }).length, 0);
 });
+
+test('message history pruning preserves the complete 24-hour sweep window', (t) => {
+  const db = new NexusDatabase(':memory:');
+  t.after(() => db.close());
+  const now = 1_700_000_000;
+
+  db.messageHistory.index({
+    groupJid: GROUP,
+    senderJid: USER,
+    key: { id: 'BOUNDARY', remoteJid: GROUP, participant: USER },
+    messageTimestamp: now - 24 * 60 * 60,
+    observedAt: now - 24 * 60 * 60,
+  });
+  db.messageHistory.index({
+    groupJid: GROUP,
+    senderJid: USER,
+    key: { id: 'OLD', remoteJid: GROUP, participant: USER },
+    messageTimestamp: now - 26 * 60 * 60,
+    observedAt: now - 26 * 60 * 60,
+  });
+
+  assert.equal(db.messageHistory.prune(undefined, now), 1);
+  assert.deepEqual(db.messageHistory.findForSweep({
+    groupJid: GROUP,
+    senderJids: [USER],
+    startSeconds: now - 24 * 60 * 60,
+    endSeconds: now,
+  }).map((row) => row.message_id), ['BOUNDARY']);
+});

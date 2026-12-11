@@ -135,6 +135,10 @@ test('vv3 rejects missing quote and unsupported media', async () => {
 
   await assert.rejects(
     () => vv3.execute(context({ mentions: [MEMBER1], quoted: null }).ctx),
+    { code: 'COMMAND_USAGE' },
+  );
+  await assert.rejects(
+    () => vv3.execute(context({ mentions: [MEMBER1], quoted: null }).ctx),
     /Reply directly/,
   );
   await assert.rejects(
@@ -157,7 +161,7 @@ test('vv3 rejects zero mentions and more than three unique recipients', async ()
   const vv3 = (await registry()).get('vv3');
   await assert.rejects(
     () => vv3.execute(context({ mentions: [] }).ctx),
-    /Mention 1 to 3/,
+    { code: 'COMMAND_USAGE' },
   );
   const many = context({
     mentions: ['111@s.whatsapp.net', '222@s.whatsapp.net', '333@s.whatsapp.net', '444@s.whatsapp.net'],
@@ -165,7 +169,7 @@ test('vv3 rejects zero mentions and more than three unique recipients', async ()
   many.ctx.groupMeta.participants.push({ id: '444@s.whatsapp.net' });
   await assert.rejects(
     () => vv3.execute(many.ctx),
-    /at most 3/,
+    { code: 'COMMAND_USAGE' },
   );
 });
 

@@ -425,7 +425,11 @@ test('!worddeduction rejects invalid words without consuming an attempt', async 
   const { games, session } = setup();
   for (const arg of ['abc', 'cranes', 'cran!', '12345', 'cra4e']) {
     const { ctx } = makeCtx(games, { args: [arg], argsText: arg });
-    await assert.rejects(() => worddeduction.execute(ctx), CommandError, arg);
+    await assert.rejects(() => worddeduction.execute(ctx), (error) => {
+      assert.equal(error.code, 'COMMAND_USAGE', arg);
+      assert.equal(error.message, 'Name a complete 5-letter word.');
+      return true;
+    });
   }
   assert.equal(session.data.attempts, 0);
 });

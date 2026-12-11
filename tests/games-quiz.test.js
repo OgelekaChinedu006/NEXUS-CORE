@@ -214,7 +214,7 @@ test('startQuiz picks from the bank using the supplied random source', () => {
   const games = createGameManager({ logger: silent });
   const first = startQuiz(games, GROUP, 'trivia', { random: () => 0 });
   assert.equal(first.data.question, TRIVIA_QUESTIONS[0]);
-  games.shutdown();
+  games.end(GROUP);
   const last = startQuiz(games, GROUP, 'trivia', { random: () => 0.999999 });
   assert.equal(last.data.question, TRIVIA_QUESTIONS.at(-1));
   games.shutdown();
@@ -694,7 +694,7 @@ test('missing database keeps the legacy random-selection fallback', () => {
   const games = createGameManager({ logger: silent });
   const first = startQuiz(games, GROUP, 'trivia', { userJid: MEMBER, random: ZERO });
   assert.equal(first.data.question, TRIVIA_QUESTIONS[0]);
-  games.shutdown();
+  games.end(GROUP);
   const last = startQuiz(games, GROUP, 'trivia', { userJid: MEMBER, random: () => 0.999999 });
   assert.equal(last.data.question, TRIVIA_QUESTIONS.at(-1));
   games.shutdown();

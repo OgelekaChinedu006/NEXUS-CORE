@@ -1,11 +1,11 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { CommandError } from '../../lib/helpers.js';
+import { commandUsageError } from '../../lib/helpers.js';
 
-function parseToggle(value, current) {
+function parseToggle(value, current, ctx) {
   if (!value) return current ? 0 : 1;
   if (['on', 'true', '1', 'enable'].includes(value)) return 1;
   if (['off', 'false', '0', 'disable'].includes(value)) return 0;
-  throw new CommandError('Use on or off.');
+  throw commandUsageError('Use on or off.');
 }
 
 export default {
@@ -16,7 +16,7 @@ export default {
   usage: 'malevolent [on|off]',
   permissions: ['admin'],
   async execute(ctx) {
-    const next = parseToggle((ctx.args[0] || '').toLowerCase(), ctx.group?.antilink);
+    const next = parseToggle((ctx.args[0] || '').toLowerCase(), ctx.group?.antilink, ctx);
     ctx.db.updateGroup(ctx.chatJid, { antilink: next });
     await ctx.reply(
       fullFrame('🕸 MALEVOLENT WARD', [

@@ -1,4 +1,4 @@
-import { CommandError } from '../../lib/helpers.js';
+import { CommandError, commandUsageError } from '../../lib/helpers.js';
 import {
   SEQUENCE_DIFFICULTIES,
   describeSequenceStart,
@@ -39,7 +39,7 @@ export default {
 
       const value = parseSequenceAnswer(ctx.args[0]);
       if (value === null) {
-        throw new CommandError('Name a whole number for the next term.');
+        throw commandUsageError('Name a whole number for the next term.');
       }
       const outcome = processSequence(session, value, ctx.senderJid);
       if (outcome) {
@@ -50,7 +50,7 @@ export default {
 
     const difficulty = ctx.args.length === 0 ? 'easy' : parseDifficulty(ctx.args[0]);
     if (ctx.args.length > 0 && !difficulty) {
-      throw new CommandError(`Choose a difficulty: ${SEQUENCE_DIFFICULTIES.join(', ')}.`);
+      throw commandUsageError(`Choose a difficulty: ${SEQUENCE_DIFFICULTIES.join(', ')}.`);
     }
     const started = startSequence(ctx.games, ctx.chatJid, {
       starterJid: ctx.senderJid,

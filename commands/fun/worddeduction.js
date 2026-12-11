@@ -1,4 +1,4 @@
-import { CommandError } from '../../lib/helpers.js';
+import { CommandError, commandUsageError } from '../../lib/helpers.js';
 import {
   WORD_DEDUCTION_WORD_LENGTH,
   describeWordDeductionStart,
@@ -39,7 +39,7 @@ export default {
 
       const word = parseWordDeduction(ctx.args[0]);
       if (word === null || !isFiveLetterWord(word)) {
-        throw new CommandError(`Name a complete ${WORD_DEDUCTION_WORD_LENGTH}-letter word.`);
+        throw commandUsageError(`Name a complete ${WORD_DEDUCTION_WORD_LENGTH}-letter word.`);
       }
       const outcome = processWordDeduction(session, word, ctx.senderJid);
       if (outcome) {

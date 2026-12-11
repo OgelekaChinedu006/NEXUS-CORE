@@ -14,6 +14,22 @@ const BOT = '999@s.whatsapp.net';
 const OWNER = 'owner@s.whatsapp.net';
 const silent = createLogger({ level: 'silent' });
 
+async function flushMicrotasks() {
+  for (let index = 0; index < 8; index += 1) await Promise.resolve();
+}
+
+test('game manager rejects a session beyond its configured capacity', () => {
+  const games = new GameManager({ maxSessions: 1 });
+  const game = { onText() {}, onLeave() {} };
+  games.start(GROUP, { type: 'one', game });
+  assert.throws(
+    () => games.start('120363000000000001@g.us', { type: 'two', game }),
+    /Too many active games/,
+  );
+  assert.equal(games.sessions.size, 1);
+  games.shutdown();
+});
+
 function makeConfig(overrides = {}) {
   return {
     prefix: '!',
@@ -261,7 +277,7 @@ test('api.end ends only its own session', () => {
 
 // ── timers ──────────────────────────────────────────────────────────────────
 
-test('session timers fire while current, and can be cleared or replaced', (t) => {
+test('session timers fire while current, and can be cleared or replaced', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const games = createGameManager();
   const session = games.start(GROUP, { type: 't', game: makeGame() });
@@ -274,15 +290,18 @@ test('session timers fire while current, and can be cleared or replaced', (t) =>
   session.setTimer('replaced', 800, () => fired.push('new'));
 
   t.mock.timers.tick(500);
+  await flushMicrotasks();
   assert.deepEqual(fired, []);
   t.mock.timers.tick(300);
+  await flushMicrotasks();
   assert.deepEqual(fired, ['new']);
   t.mock.timers.tick(200);
+  await flushMicrotasks();
   assert.deepEqual(fired, ['new', ['turn', true, 'function']]);
   assert.equal(session.timers.size, 0);
 });
 
-test('ending a session clears its timers, and a new session in the chat is unaffected', (t) => {
+test('ending a session clears its timers, and a new session in the chat is unaffected', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const games = createGameManager();
   const fired = [];
@@ -295,10 +314,11 @@ test('ending a session clears its timers, and a new session in the chat is unaff
   const second = games.start(GROUP, { type: 't', game: makeGame() });
   second.setTimer('y', 1000, () => fired.push('second'));
   t.mock.timers.tick(1000);
+  await flushMicrotasks();
   assert.deepEqual(fired, ['second']);
 });
 
-test('a timer whose session is no longer the chat session does not run (stale id guard)', (t) => {
+test('a timer whose session is no longer the chat session does not run (stale id guard)', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const games = createGameManager();
   const fired = [];
@@ -311,6 +331,7 @@ test('a timer whose session is no longer the chat session does not run (stale id
   second.setTimer('y', 1000, () => fired.push('current'));
 
   t.mock.timers.tick(1000);
+  await flushMicrotasks();
   assert.deepEqual(fired, ['current']);
 });
 
@@ -330,7 +351,7 @@ test('shutdown clears every timer and every session', (t) => {
   assert.equal(games.hasSession(MEMBER), false);
 });
 
-test('errors thrown by timer callbacks are isolated and logged', (t) => {
+test('errors thrown by timer callbacks are isolated and logged', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const errors = [];
   const games = createGameManager({ logger: { error: (m) => errors.push(m), warn() {} } });
@@ -339,7 +360,197 @@ test('errors thrown by timer callbacks are isolated and logged', (t) => {
     throw new Error('timer boom');
   });
   assert.doesNotThrow(() => t.mock.timers.tick(100));
+  await flushMicrotasks();
   assert.match(errors[0], /timer boom/);
+});
+
+test('game operations serialize, drain during bounded shutdown, and cannot send after ending', async () => {
+  const sent = [];
+  const errors = [];
+  const games = createGameManager({
+    getSocket: () => ({ async sendMessage(jid, content) { sent.push({ jid, content }); } }),
+    logger: { error: (message) => errors.push(message), warn() {} },
+  });
+  let releaseFirst;
+  const gate = new Promise((resolve) => { releaseFirst = resolve; });
+  const order = [];
+  const session = games.start(GROUP, {
+    type: 'serialized',
+    game: {
+      async onText(_session, input, api) {
+        order.push(`start:${input.text}`);
+        if (input.text === 'one') await gate;
+        if (input.text === 'two') {
+          api.end();
+          await api.send('final');
+        }
+        order.push(`finish:${input.text}`);
+      },
+    },
+  });
+  const first = games.handleText({ chatJid: GROUP, text: 'one' });
+  const second = games.handleText({ chatJid: GROUP, text: 'two' });
+  await flushMicrotasks();
+  assert.deepEqual(order, ['start:one']);
+  releaseFirst();
+  await Promise.all([first, second]);
+  assert.deepEqual(order, ['start:one', 'finish:one', 'start:two', 'finish:two']);
+  assert.equal(sent.length, 1);
+  assert.equal(await session.api.send('late'), null);
+  assert.equal(games.pendingOperations.size, 0);
+  assert.equal(errors.length, 0);
+  await games.shutdown();
+  await games.shutdown();
+});
+
+test('external session end rejects a paused callback that resumes and calls end/send', async () => {
+  const sent = [];
+  const games = createGameManager({
+    getSocket: () => ({ async sendMessage(jid, content) { sent.push({ jid, content }); } }),
+  });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let staleEndResult = 'pending';
+  let staleSendResult = 'pending';
+
+  const session = games.start(GROUP, {
+    type: 'race',
+    game: {
+      async onText(_session, _input, api) {
+        await gate;
+        staleEndResult = api.end();
+        staleSendResult = await api.send('stale');
+      },
+    },
+  });
+  const operation = games.handleText({ chatJid: GROUP, text: 'pause' });
+  await flushMicrotasks();
+  assert.equal(games.end(GROUP), session);
+  release();
+  await operation;
+  assert.equal(staleEndResult, false);
+  assert.equal(staleSendResult, null);
+  assert.equal(session.ended, true);
+  assert.equal(session.finalSendAllowed, false);
+  assert.deepEqual(sent, []);
+});
+
+test('session replacement invalidates an old callback send and old api.end', async () => {
+  const sent = [];
+  const games = createGameManager({
+    getSocket: () => ({ async sendMessage(jid, content) { sent.push({ jid, content }); } }),
+  });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let oldEndResult = 'pending';
+  let oldSendResult = 'pending';
+
+  const old = games.start(GROUP, {
+    type: 'old',
+    game: {
+      async onText(_session, _input, api) {
+        await gate;
+        oldEndResult = api.end();
+        oldSendResult = await api.send('old');
+      },
+    },
+  });
+  const operation = games.handleText({ chatJid: GROUP, text: 'pause' });
+  await flushMicrotasks();
+  games.sessions.delete(GROUP);
+  const replacement = games.start(GROUP, { type: 'new', game: makeGame() });
+  release();
+  await operation;
+
+  assert.equal(oldEndResult, false);
+  assert.equal(oldSendResult, null);
+  assert.equal(games.get(GROUP), replacement);
+  assert.equal(old.ended, false);
+  assert.equal(old.finalSendAllowed, false);
+  assert.deepEqual(sent, []);
+});
+
+test('game shutdown blocks new work and waits boundedly for in-flight callbacks', async () => {
+  const errors = [];
+  const games = createGameManager({
+    shutdownTimeoutMs: 10,
+    logger: { error: (message) => errors.push(message), warn() {} },
+  });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let lateSend = null;
+  const session = games.start(GROUP, {
+    type: 'pending',
+    game: {
+      async onText(_session, _input, api) {
+        await gate;
+        lateSend = await api.send('must not send');
+      },
+    },
+  });
+  const operation = games.handleText({ chatJid: GROUP, text: 'work' });
+  await flushMicrotasks();
+  const shutdown = games.shutdown();
+  assert.equal(await games.handleText({ chatJid: GROUP, text: 'new work' }), false);
+  assert.equal(await shutdown, false);
+  assert.match(errors.join('\n'), /shutdown wait timed out/);
+  release();
+  await operation;
+  assert.equal(lateSend, null);
+  assert.equal(games.pendingOperations.size, 0);
+  assert.equal(session.ended, true);
+});
+
+test('a running game timer cannot deliver after shutdown starts', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent = [];
+  const games = createGameManager({
+    getSocket: () => ({ async sendMessage(jid, content) { sent.push({ jid, content }); } }),
+  });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let started = false;
+  let delivery = 'pending';
+  const session = games.start(GROUP, {
+    type: 'timer',
+    game: makeGame(),
+  });
+  session.setTimer('work', 1, async (_current, api) => {
+    started = true;
+    await gate;
+    delivery = await api.send('too late');
+  });
+
+  t.mock.timers.tick(1);
+  await flushMicrotasks();
+  assert.equal(started, true);
+  const shutdown = games.shutdown();
+  release();
+  assert.equal(await shutdown, true);
+  assert.equal(delivery, null);
+  assert.deepEqual(sent, []);
+});
+
+test('game operation capacity rejects excess work explicitly', async () => {
+  const errors = [];
+  const games = createGameManager({
+    maxPendingOperations: 1,
+    logger: { error: (message) => errors.push(message), warn() {} },
+  });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  games.start(GROUP, {
+    type: 'limited',
+    game: { async onText() { await gate; } },
+  });
+  const first = games.handleText({ chatJid: GROUP, text: 'one' });
+  await Promise.resolve();
+  assert.equal(await games.handleText({ chatJid: GROUP, text: 'two' }), false);
+  assert.match(errors.join('\n'), /operation capacity reached/);
+  release();
+  await first;
+  assert.equal(games.pendingOperations.size, 0);
+  await games.shutdown();
 });
 
 // ── handler integration ─────────────────────────────────────────────────────

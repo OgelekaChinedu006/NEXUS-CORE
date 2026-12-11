@@ -1,5 +1,5 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { CommandError, nowSeconds } from '../../lib/helpers.js';
+import { CommandError, commandUsageError, nowSeconds } from '../../lib/helpers.js';
 
 function formatInZone(seconds, timezone) {
   try {
@@ -24,7 +24,15 @@ export default {
   async execute(ctx) {
     const timezone = ctx.args[0] || ctx.config.timezone;
     const now = nowSeconds();
-    const local = formatInZone(now, timezone);
+    let local;
+    try {
+      local = formatInZone(now, timezone);
+    } catch (error) {
+      if (ctx.args[0] && error instanceof CommandError) {
+        throw commandUsageError(error.message);
+      }
+      throw error;
+    }
     const configured = timezone === ctx.config.timezone ? null : formatInZone(now, ctx.config.timezone);
 
     await ctx.reply(

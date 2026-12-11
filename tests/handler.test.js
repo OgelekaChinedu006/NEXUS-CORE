@@ -1,13 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { createHandler } from '../handler/handler.js';
+import akashaCommand from '../commands/ai/akasha.js';
+import profanityCommand from '../commands/security/profanity.js';
+import spamruneCommand from '../commands/atlas-rune/spamrune.js';
+import bankCommand from '../commands/economy/bank.js';
+import exileCommand from '../commands/domain/exile.js';
 import silenceCommand from '../commands/domain/silence.js';
 import unsilenceCommand from '../commands/domain/unsilence.js';
-import { NexusDatabase } from '../lib/database.js';
+import maliceCommand from '../commands/sovereign/malice.js';
+import modeCommand from '../commands/sovereign/mode.js';
+import { MALICE_SETTING_KEY, NexusDatabase } from '../lib/database.js';
+import { CommandError } from '../lib/helpers.js';
 import { createLogger } from '../lib/logger.js';
 
 const GROUP = '120363000000000000@g.us';
+const OTHER_GROUP = '120363000000000001@g.us';
 const MEMBER = '111@s.whatsapp.net';
+const OTHER = '444@s.whatsapp.net';
 const ADMIN = '222@s.whatsapp.net';
 const SUDO = '333@s.whatsapp.net';
 const BOT = '999@s.whatsapp.net';
@@ -144,12 +157,335 @@ function createHarness(t, { commands = [makeCommand()], config = {}, groupMeta, 
     services: {},
   });
   handler.attach(socket);
-  t.after(() => {
-    handler.shutdown();
-    db.close();
+  t.after(async () => {
+    await handler.shutdown();
+    await db.close();
   });
   return { db, socket, handler, games: handler.games };
 }
+
+test('central cleanup expires temporary runtime state and isolates cleanup failures', (t) => {
+  const { db, handler } = createHarness(t);
+  const now = Date.now();
+  const timer = handler.pruneTimer;
+  handler.attach(makeSocket());
+  assert.equal(handler.pruneTimer, timer);
+
+  handler.metadataCache.set('expired', { expiresAt: now - 1 });
+  handler.cooldowns.set('expired', now - 1);
+  handler.noticeBuckets.set('expired', now - 1);
+  handler.rateBuckets.set('expired', [now - 20_000]);
+  handler.rateBuckets.set('active', [now - 20_000, now]);
+  handler.sweepConfirmations.set('expired', { expiresAt: now - 1 });
+  handler.sweepConfirmations.set('active', { expiresAt: now + 60_000 });
+  handler.crushRemovals.set('expired', now - 1);
+  handler.crushRemovals.set('active', now + 60_000);
+  for (let index = 0; index < 1100; index += 1) {
+    handler.metadataCache.set(`burst-${index}`, { expiresAt: now + 60_000 });
+  }
+  handler.metadataCache.set('active', { expiresAt: now + 60_000 });
+
+  const cleanups = [];
+  const logs = [];
+  db.runMaintenanceAsync = async () => ({
+    ok: false,
+    error: { code: 'TEST_CLEANUP_FAILURE', message: 'test cleanup failure' },
+  });
+  handler.logger = { debug: (message) => logs.push(message) };
+
+  handler.pruneCaches();
+
+  assert.equal(handler.metadataCache.size, 1000);
+  assert.equal(handler.metadataCache.has('active'), true);
+  assert.equal(handler.cooldowns.size, 0);
+  assert.equal(handler.noticeBuckets.size, 0);
+  assert.deepEqual([...handler.rateBuckets.keys()], ['active']);
+  assert.deepEqual([...handler.rateBuckets.get('active')], [now]);
+  assert.deepEqual([...handler.sweepConfirmations.keys()], ['active']);
+  assert.deepEqual([...handler.crushRemovals.keys()], ['active']);
+  assert.deepEqual(cleanups, []);
+  assert.equal(handler.pruning, false);
+});
+
+test('routine cleanup preserves persistent moderation data and mercy markers', (t) => {
+  const { db, handler } = createHarness(t);
+  const now = Math.floor(Date.now() / 1000);
+  db.ensureGroup(GROUP, 'Test Domain');
+  db.addWarning(GROUP, MEMBER, 'persistent warning', ADMIN);
+  db.logModeration(GROUP, 'kick', MEMBER, ADMIN, 'persistent moderation record');
+  db.banFromGroup(GROUP, MEMBER, 'persistent group ban', ADMIN);
+  db.banGlobal(OTHER, 'persistent global ban', ADMIN);
+  db.addOperator(SUDO, OWNER);
+  db.runes.incrementViolation(GROUP, MEMBER, 'link', now - 100_000);
+  db.profanity.incrementViolation(GROUP, MEMBER, now - 100_000);
+  db.profanity.claimEvent(`mercy:${GROUP}:${MEMBER}`, now - 100_000);
+  db.runes.recordEvent(`mercy:global:${MEMBER}`, 'call', now - 100_000);
+  db.individualSilences.set(GROUP, MEMBER, { moderatorJid: ADMIN });
+  db.individualSilences.set(GROUP, OTHER, {
+    expiresAt: now + 60,
+    moderatorJid: ADMIN,
+  });
+  db.individualSilences.set(OTHER_GROUP, OTHER, {
+    expiresAt: now - 1,
+    moderatorJid: ADMIN,
+  });
+
+  handler.pruneCaches();
+
+  assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM warnings').get().count, 1);
+  assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM moderation').get().count, 1);
+  assert.equal(db.isBannedFromGroup(GROUP, MEMBER), true);
+  assert.equal(db.isGloballyBanned(OTHER), true);
+  assert.equal(db.isOperator(SUDO), true);
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'link'), 1);
+  assert.equal(db.profanity.getViolationCount(GROUP, MEMBER), 1);
+  assert.equal(db.profanity.hasEvent(`mercy:${GROUP}:${MEMBER}`), true);
+  assert.equal(db.runes.hasEvent(`mercy:global:${MEMBER}`, 'call'), true);
+  assert.equal(db.individualSilences.getActive(GROUP, [MEMBER]).expires_at, null);
+  assert.equal(db.individualSilences.getActive(GROUP, [OTHER]).expires_at, now + 60);
+  assert.equal(db.db.prepare(
+    'SELECT COUNT(*) AS count FROM individual_silences WHERE group_jid = ?',
+  ).get(OTHER_GROUP).count, 1);
+});
+
+test('scheduled maintenance preserves moderation data across shutdown and database reopen', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-phase5-db-'));
+  const databasePath = path.join(tempDir, 'isolated.db');
+  let db = new NexusDatabase(databasePath);
+  let handler;
+  t.after(async () => {
+    await handler?.shutdown();
+    db?.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  db.ensureGroup(GROUP, 'Persistent Test Group');
+  db.addWarning(GROUP, MEMBER, 'persistent warning', ADMIN);
+  db.logModeration(GROUP, 'kick', MEMBER, ADMIN, 'persistent moderation');
+  db.banFromGroup(GROUP, MEMBER, 'persistent group ban', ADMIN);
+  db.banGlobal(OTHER, 'persistent global ban', ADMIN);
+  db.addOperator(SUDO, OWNER);
+  db.runes.incrementViolation(GROUP, MEMBER, 'link');
+  db.profanity.incrementViolation(GROUP, MEMBER);
+  db.runes.recordEvent(`mercy:global:${MEMBER}`, 'call');
+  db.individualSilences.set(GROUP, MEMBER, { moderatorJid: ADMIN });
+  db.individualSilences.set(GROUP, OTHER, {
+    expiresAt: Math.floor(Date.now() / 1000) + 3600,
+    moderatorJid: ADMIN,
+  });
+
+  handler = createHandler({
+    config: makeConfig(),
+    db,
+    logger,
+    registry: makeRegistry([]),
+    connection: null,
+  });
+  for (const field of [
+    'maintenanceLastIntegrity',
+    'maintenanceLastCheckpoint',
+    'maintenanceLastDiagnostics',
+    'maintenanceLastTempCleanup',
+    'maintenanceLastRuntimeDiagnostics',
+    'maintenanceLastCleanup',
+  ]) {
+    handler[field] = 0;
+  }
+  handler.runMaintenance(Date.now());
+  await handler.maintenanceTempCleanupPromise;
+  handler.pruneCaches();
+  await handler.shutdown();
+  handler = null;
+  db.close();
+
+  db = await NexusDatabase.open(databasePath);
+  assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM warnings').get().count, 1);
+  assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM moderation').get().count, 1);
+  assert.equal(db.isBannedFromGroup(GROUP, MEMBER), true);
+  assert.equal(db.isGloballyBanned(OTHER), true);
+  assert.equal(db.isOperator(SUDO), true);
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'link'), 1);
+  assert.equal(db.profanity.getViolationCount(GROUP, MEMBER), 1);
+  assert.equal(db.runes.hasEvent(`mercy:global:${MEMBER}`, 'call'), true);
+  assert.equal(db.individualSilences.getActive(GROUP, [MEMBER]).expires_at, null);
+  assert.ok(db.individualSilences.getActive(GROUP, [OTHER]).expires_at);
+  assert.equal(db.integrityCheck.ok, true);
+});
+
+test('worker maintenance and temporary cleanup failures are isolated and cannot overlap', async (t) => {
+  const { db, handler } = createHarness(t);
+  const now = Date.now();
+  const logs = [];
+  handler.logger = {
+    debug: () => {},
+    warn: (message) => logs.push(message),
+    error: (message) => logs.push(message),
+  };
+
+  db.runMaintenanceAsync = async () => ({
+    ok: false,
+    error: { code: 'WORKER_TEST_FAILURE', message: 'maintenance worker failure' },
+  });
+  handler.services = {
+    soundSticker: {
+      cleanupOrphanedWorkDirs: async () => {
+        throw new Error('temp-cleanup failure');
+      },
+    },
+  };
+  handler.maintenanceLastIntegrity = 0;
+  handler.maintenanceLastCheckpoint = 0;
+  handler.maintenanceLastDiagnostics = 0;
+  handler.maintenanceLastTempCleanup = 0;
+
+  await handler.runMaintenance(now);
+  await handler.maintenanceTempCleanupPromise;
+
+  assert.ok(logs.some((line) => line.includes('SQLite quick_check failed: maintenance worker failure')));
+  assert.ok(logs.some((line) => line.includes('SQLite passive WAL checkpoint failed: maintenance worker failure')));
+  assert.ok(logs.some((line) => line.includes('SQLite storage diagnostics failed: maintenance worker failure')));
+  assert.ok(logs.some((line) => line.includes('Orphaned sound-sticker cleanup failed')));
+  assert.equal(handler.maintenanceLastIntegrity, now);
+  assert.equal(handler.maintenanceLastCheckpoint, now);
+  assert.equal(handler.maintenanceLastDiagnostics, now);
+  assert.equal(handler.maintenanceLastTempCleanup, now);
+
+  let overlapCalls = 0;
+  handler.maintenanceRunning = true;
+  db.runMaintenanceAsync = async () => { overlapCalls += 1; return { ok: true }; };
+  handler.maintenanceLastIntegrity = 0;
+  await handler.runMaintenance(now + 24 * 60 * 60 * 1000);
+  assert.equal(overlapCalls, 0);
+});
+
+test('cleanup worker failure is isolated and overlapping cleanup is rejected', async (t) => {
+  const { db, handler } = createHarness(t);
+  const now = Date.now();
+  const logs = [];
+  handler.logger = {
+    debug: () => {},
+    warn: (message) => logs.push(message),
+    error: (message) => logs.push(message),
+  };
+  handler.maintenanceLastCleanup = 0;
+  db.runMaintenanceAsync = async (tasks) => {
+    assert.equal(tasks.cleanup, true);
+    assert.equal(tasks.cleanupNowSeconds, Math.floor(now / 1000));
+    return {
+      ok: true,
+      results: {
+        cleanup: {
+          ok: false,
+          status: 'failed',
+          error: { code: 'CLEANUP_LOCKED', message: 'cleanup worker could not obtain lock' },
+        },
+      },
+    };
+  };
+
+  await handler.runMaintenance(now);
+  assert.ok(logs.some((line) => line.includes('SQLite database cleanup failed: cleanup worker could not obtain lock')));
+  assert.equal(handler.maintenanceRunning, false);
+
+  let overlapCalls = 0;
+  handler.maintenanceRunning = true;
+  db.runMaintenanceAsync = async () => { overlapCalls += 1; return { ok: true }; };
+  await handler.runMaintenance(now + 60_000);
+  assert.equal(overlapCalls, 0);
+});
+
+test('runtime diagnostics report memory and collection sizes once maintenance is due', async (t) => {
+  const { handler } = createHarness(t);
+  const debugLines = [];
+  handler.logger = {
+    debug: (line) => debugLines.push(line),
+    warn: () => {},
+    error: () => {},
+  };
+  handler.maintenanceLastRuntimeDiagnostics = 0;
+
+  await handler.runMaintenance(Date.now());
+
+  assert.ok(debugLines.some((line) => line.startsWith('Runtime:') && line.includes('collections=')));
+  assert.equal(handler.maintenanceRunning, false);
+});
+
+test('shutdown clears scheduler and caches and bounds Horus waiting', async (t) => {
+  const { handler } = createHarness(t);
+  handler.statusCache.put({ id: 'status', message: { conversation: 'status' } });
+  handler.horus.cache.set('horus', { expiresAt: Date.now() + 60000 });
+  handler.horus.vanishSeen.set('seen', Date.now() + 60000);
+
+  await handler.shutdown();
+  let quickChecks = 0;
+  handler.db.quickCheck = () => { quickChecks += 1; return { ok: true, messages: ['ok'] }; };
+  await handler.runMaintenance(Date.now() + 24 * 60 * 60 * 1000);
+
+  assert.equal(handler.pruneTimer, null);
+  assert.equal(quickChecks, 0);
+  assert.equal(handler.statusCache.size, 0);
+  assert.equal(handler.horus.cache.size, 0);
+  assert.equal(handler.horus.vanishSeen.size, 0);
+});
+
+test('failed startup integrity logging cannot abort handler initialization', async (t) => {
+  const db = new NexusDatabase(':memory:');
+  db.integrityCheck = {
+    ok: false,
+    status: 'unavailable',
+    verified: false,
+    messages: [],
+    error: { code: 'SQLITE_BUSY', message: 'temporary lock' },
+  };
+  const throwingLogger = {
+    debug() { throw new Error('logger failure'); },
+    warn() { throw new Error('logger failure'); },
+    error() { throw new Error('logger failure'); },
+  };
+  const handler = createHandler({
+    config: makeConfig(),
+    db,
+    logger: throwingLogger,
+    registry: makeRegistry([makeCommand()]),
+    connection: { state: 'open', uptimeMs: 1000 },
+    services: {},
+  });
+  t.after(async () => {
+    await handler.shutdown();
+    await db.close();
+  });
+
+  assert.equal(handler.integrityWarningActive, true);
+});
+
+test('handler shutdown stops and awaits in-progress database maintenance', async (t) => {
+  const { db, handler } = createHarness(t);
+  let resolveMaintenance;
+  let stopCalls = 0;
+  db.runMaintenanceAsync = () => new Promise((resolve) => {
+    resolveMaintenance = resolve;
+  });
+  db.stopMaintenance = async () => {
+    stopCalls += 1;
+    resolveMaintenance({
+      ok: false,
+      cancelled: true,
+      error: { code: 'MAINTENANCE_CANCELLED', message: 'stopped' },
+    });
+  };
+  handler.maintenanceLastIntegrity = 0;
+  handler.maintenanceLastCheckpoint = 0;
+  handler.maintenanceLastDiagnostics = 0;
+
+  const maintenance = handler.runMaintenance(Date.now());
+  assert.equal(handler.maintenanceRunning, true);
+  await handler.shutdown();
+  await maintenance;
+
+  assert.equal(stopCalls, 1);
+  assert.equal(handler.maintenanceRunning, false);
+  assert.equal(handler.maintenancePromise, null);
+});
 
 test('command context preserves the cached fromMe key for private quoted messages', async (t) => {
   for (const fromMe of [true, false]) {
@@ -634,6 +970,645 @@ test('commands receive parsed arguments and a complete context', async (t) => {
   assert.match(socket.sent[0].content.text, /echo:one\|two/);
 });
 
+test('a false Horus admission is not treated as message-processing success or failure', async (t) => {
+  const { socket, handler } = createHarness(t);
+  let admissions = 0;
+  handler.horus.observeUpsert = () => {
+    admissions += 1;
+    return false;
+  };
+
+  await assert.doesNotReject(() => handler.processMessage(
+    socket,
+    makeMessage({ id: 'HORUS-REJECTED', text: '!echo still-works' }),
+  ));
+  assert.equal(admissions, 1);
+  assert.equal(socket.sent.length, 1);
+  assert.match(socket.sent[0].content.text, /echo:still-works/);
+});
+
+test('MALICE off preserves ctx.reply and ctx.replyContent delivery', async (t) => {
+  const command = makeCommand({
+    async execute(ctx) {
+      await ctx.reply('plain reply', { mentions: [ctx.senderJid] });
+      await ctx.replyContent(
+        { image: { url: 'https://example.test/image.png' }, caption: 'rich reply' },
+        { ephemeralExpiration: 60 },
+      );
+    },
+  });
+  const { socket, handler } = createHarness(t, { commands: [command] });
+  const message = makeMessage({ id: 'MALICE-OFF', text: '!echo hello' });
+
+  await handler.processMessage(socket, message);
+
+  assert.equal(socket.sent.length, 2);
+  assert.equal(socket.sent[0].jid, MEMBER);
+  assert.deepEqual(socket.sent[0].content, { text: 'plain reply', mentions: [MEMBER] });
+  assert.equal(socket.sent[0].options.quoted, message);
+  assert.equal(socket.sent[1].jid, MEMBER);
+  assert.deepEqual(socket.sent[1].content, {
+    image: { url: 'https://example.test/image.png' },
+    caption: 'rich reply',
+  });
+  assert.equal(socket.sent[1].options.quoted, message);
+  assert.equal(socket.sent[1].options.ephemeralExpiration, 60);
+  assert.equal(socket.sent.filter(({ content }) => content.react).length, 0);
+});
+
+test('MALICE on buffers public replies, suppresses success and leaves direct sends alone', async (t) => {
+  let continueExecution;
+  const executionPaused = new Promise((resolve) => {
+    continueExecution = resolve;
+  });
+  let replyReturned;
+  const replyCaptured = new Promise((resolve) => {
+    replyReturned = resolve;
+  });
+  const command = makeCommand({
+    async execute(ctx) {
+      await ctx.reply('captured text');
+      await ctx.replyContent({ image: { url: 'https://example.test/image.png' } });
+      await ctx.sock.sendMessage('side-effect@s.whatsapp.net', { text: 'private side effect' });
+      replyReturned();
+      await executionPaused;
+    },
+  });
+  const { db, socket, handler } = createHarness(t, { commands: [command] });
+  db.setSetting(MALICE_SETTING_KEY, true);
+
+  const processing = handler.processMessage(socket, makeMessage({ id: 'MALICE-ON' }));
+  await replyCaptured;
+  assert.equal(socket.sent.length, 1);
+  assert.equal(socket.sent[0].jid, 'side-effect@s.whatsapp.net');
+
+  continueExecution();
+  await processing;
+  assert.equal(socket.sent.filter(({ jid }) => jid === 'side-effect@s.whatsapp.net').length, 1);
+  const reactions = socket.sent.filter(({ content }) => content.react);
+  assert.equal(reactions.length, 1);
+  assert.deepEqual(reactions[0], {
+    jid: MEMBER,
+    content: { react: { text: '✅', key: { id: 'MALICE-ON', remoteJid: MEMBER, fromMe: false } } },
+    options: {},
+  });
+});
+
+test('MALICE usage forwarding preserves ordered text and rich responses with origin context', async (t) => {
+  let receivedMessage;
+  let receivedSender;
+  const command = makeCommand({
+    async execute(ctx) {
+      receivedMessage = ctx.message;
+      receivedSender = ctx.senderJid;
+      ctx.markUsage();
+      await ctx.reply('Use !echo <text>', { mentions: [ctx.senderJid] });
+      await ctx.replyContent(
+        { image: { url: 'https://example.test/usage.png' }, caption: 'Additional instructions' },
+        { ephemeralExpiration: 60 },
+      );
+    },
+  });
+  const { db, socket, handler } = createHarness(t, {
+    commands: [command],
+    groupMeta: makeGroupMeta(),
+  });
+  db.setSetting(MALICE_SETTING_KEY, true);
+  const message = makeMessage({
+    id: 'MALICE-USAGE',
+    chat: GROUP,
+    sender: MEMBER,
+    text: '!echo',
+  });
+
+  await handler.processMessage(socket, message);
+
+  const reactions = socket.sent.filter(({ content }) => content.react);
+  assert.equal(reactions.length, 1);
+  assert.deepEqual(reactions[0], {
+    jid: GROUP,
+    content: { react: { text: '⚠️', key: message.key } },
+    options: {},
+  });
+  const ownerPayloads = socket.sent.filter(({ jid, content }) => jid === OWNER && !content.react);
+  assert.equal(ownerPayloads.length, 3);
+  assert.match(ownerPayloads[0].content.text, /OUTCOME: USAGE/);
+  assert.match(ownerPayloads[0].content.text, /Test Domain/);
+  assert.match(ownerPayloads[0].content.text, new RegExp(GROUP));
+  assert.match(ownerPayloads[0].content.text, new RegExp(MEMBER));
+  assert.match(ownerPayloads[0].content.text, /MESSAGE ID: MALICE-USAGE/);
+  assert.match(ownerPayloads[0].content.text, /!echo/);
+  assert.equal(ownerPayloads[1].content.text, 'Use !echo <text>');
+  assert.deepEqual(ownerPayloads[1].content.mentions, [MEMBER]);
+  assert.equal(ownerPayloads[1].options.quoted, undefined);
+  assert.deepEqual(ownerPayloads[2].content, {
+    image: { url: 'https://example.test/usage.png' },
+    caption: 'Additional instructions',
+  });
+  assert.equal(ownerPayloads[2].options.ephemeralExpiration, 60);
+  assert.equal(ownerPayloads[2].options.quoted, undefined);
+  assert.equal(receivedMessage, message);
+  assert.equal(receivedSender, MEMBER);
+  assert.equal(message.key.id, 'MALICE-USAGE');
+});
+
+test('MALICE forwards existing failure responses and does not infer usage from CommandError text', async (t) => {
+  const command = makeCommand({
+    async execute(ctx) {
+      await ctx.reply('Earlier response');
+      throw new CommandError('Use !echo <text> to continue.');
+    },
+  });
+  const { db, socket, handler } = createHarness(t, { commands: [command] });
+  db.setSetting(MALICE_SETTING_KEY, true);
+
+  await handler.processMessage(socket, makeMessage({ id: 'MALICE-FAILURE' }));
+
+  assert.deepEqual(
+    socket.sent.filter(({ content }) => content.react).map(({ content }) => content.react.text),
+    ['❌'],
+  );
+  const ownerPayloads = socket.sent.filter(({ jid }) => jid === OWNER);
+  assert.equal(ownerPayloads.length, 3);
+  assert.match(ownerPayloads[0].content.text, /OUTCOME: FAILURE/);
+  assert.equal(ownerPayloads[1].content.text, 'Earlier response');
+  assert.match(ownerPayloads[2].content.text, /Use !echo <text> to continue/);
+});
+
+test('MALICE classifies only explicitly marked CommandErrors as usage', async (t) => {
+  const command = makeCommand({
+    async execute(ctx) {
+        throw new CommandError('Use !echo <text> to continue.', { code: 'COMMAND_USAGE' });
+    },
+  });
+  const { db, socket, handler } = createHarness(t, { commands: [command] });
+  db.setSetting(MALICE_SETTING_KEY, true);
+
+  await handler.processMessage(socket, makeMessage({ id: 'MALICE-MARKED-USAGE' }));
+
+  assert.deepEqual(
+    socket.sent.filter(({ content }) => content.react).map(({ content }) => content.react.text),
+    ['⚠️'],
+  );
+  const ownerPayloads = socket.sent.filter(({ jid, content }) => jid === OWNER && !content.react);
+  assert.equal(ownerPayloads.length, 2);
+  assert.match(ownerPayloads[0].content.text, /OUTCOME: USAGE/);
+  assert.match(ownerPayloads[1].content.text, /Use !echo <text> to continue/);
+});
+
+test('MALICE maps corrected command usage to warning and operational failure to failure', async (t) => {
+  const { db, socket, handler } = createHarness(t, { commands: [bankCommand] });
+  db.setSetting(MALICE_SETTING_KEY, true);
+
+  await handler.processMessage(
+    socket,
+    makeMessage({ id: 'MALICE-BANK-USAGE', chat: GROUP, sender: MEMBER, text: '!bank deposit abc' }),
+  );
+  db.ensureEconomy = () => {
+    throw new Error('injected economy database failure');
+  };
+  await handler.processMessage(
+    socket,
+    makeMessage({ id: 'MALICE-BANK-FAILURE', chat: GROUP, sender: ADMIN, text: '!bank deposit 100' }),
+  );
+
+  assert.deepEqual(
+    socket.sent.filter(({ content }) => content.react).map(({ content }) => content.react.text),
+    ['⚠️', '❌'],
+  );
+  const ownerPayloads = socket.sent.filter(({ jid, content }) => jid === OWNER && !content.react);
+  assert.equal(ownerPayloads.filter(({ content }) => /OUTCOME: USAGE/.test(content.text)).length, 1);
+  assert.equal(ownerPayloads.filter(({ content }) => /OUTCOME: FAILURE/.test(content.text)).length, 1);
+  assert.ok(ownerPayloads.some(({ content }) => /Name an amount between 1 and 1,000,000/.test(content.text)));
+  assert.ok(ownerPayloads.some(({ content }) => /curse collapsed before completion/.test(content.text)));
+});
+
+test('MALICE classifies shared AI prompt usage and provider failures without changing OFF replies', async (t) => {
+  const command = { ...akashaCommand, cooldownMs: 0 };
+  const { db, socket, handler } = createHarness(t, { commands: [command] });
+  handler.services.ai = {
+    async chat({ prompt }) {
+      if (prompt === 'provider outage') throw new CommandError('AI provider unavailable');
+      return 'unexpected answer';
+    },
+  };
+  db.setSetting(MALICE_SETTING_KEY, true);
+
+  await handler.processMessage(socket, makeMessage({ id: 'MALICE-AKASHA-USAGE', text: '!akasha' }));
+  await handler.processMessage(
+    socket,
+    makeMessage({ id: 'MALICE-AKASHA-FAILURE', text: '!akasha provider outage' }),
+  );
+
+  assert.deepEqual(
+    socket.sent.filter(({ content }) => content.react).map(({ content }) => content.react.text),
+    ['⚠️', '❌'],
+  );
+  const ownerPayloads = socket.sent.filter(({ jid }) => jid === OWNER);
+  assert.equal(ownerPayloads.length, 4);
+  assert.match(ownerPayloads[0].content.text, /OUTCOME: USAGE/);
+  assert.match(ownerPayloads[1].content.text, /Akasha/i);
+  assert.match(ownerPayloads[2].content.text, /OUTCOME: FAILURE/);
+  assert.match(ownerPayloads[3].content.text, /AI provider unavailable/);
+
+  db.setSetting(MALICE_SETTING_KEY, false);
+  await handler.processMessage(
+    socket,
+    makeMessage({ id: 'MALICE-AKASHA-OFF', text: '!akasha' }),
+  );
+  assert.equal(socket.sent.filter(({ content }) => content.react).length, 2);
+  assert.equal(socket.sent.at(-1).jid, MEMBER);
+  assert.match(socket.sent.at(-1).content.text, /Akasha/i);
+});
+
+test('MALICE classifies a missing moderation target as usage through shared validation', async (t) => {
+  const { db, socket, handler } = createHarness(t, {
+    commands: [exileCommand],
+    groupMeta: makeGroupMeta(true),
+  });
+  db.setSetting(MALICE_SETTING_KEY, true);
+
+  await handler.processMessage(
+    socket,
+    makeMessage({ id: 'MALICE-EXILE-MISSING', chat: GROUP, sender: ADMIN, text: '!exile' }),
+  );
+
+  assert.deepEqual(
+    socket.sent.filter(({ content }) => content.react).map(({ content }) => content.react.text),
+    ['⚠️'],
+  );
+  const ownerPayloads = socket.sent.filter(({ jid }) => jid === OWNER);
+  assert.equal(ownerPayloads.length, 2);
+  assert.match(ownerPayloads[0].content.text, /OUTCOME: USAGE/);
+  assert.match(ownerPayloads[1].content.text, /Mention the target/);
+});
+
+test('MALICE classifies non-user reset targets as usage and reset database errors as failures', async (t) => {
+  const commands = [
+    { ...spamruneCommand, cooldownMs: 0 },
+    { ...profanityCommand, cooldownMs: 0 },
+  ];
+  const { db, socket, handler } = createHarness(t, {
+    commands,
+    groupMeta: makeGroupMeta(true),
+  });
+  db.setSetting(MALICE_SETTING_KEY, true);
+  db.ensureGroup(GROUP, 'Test Domain');
+  db.runes.incrementViolation(GROUP, MEMBER, 'link');
+  db.profanity.incrementViolation(GROUP, MEMBER);
+
+  await handler.processMessage(
+    socket,
+    makeMessage({
+      id: 'MALICE-RUNE-GROUP-RESET',
+      chat: GROUP,
+      sender: ADMIN,
+      text: `!spamrune reset ${GROUP}`,
+    }),
+  );
+  await handler.processMessage(
+    socket,
+    makeMessage({
+      id: 'MALICE-PROFANITY-GROUP-RESET',
+      chat: GROUP,
+      sender: ADMIN,
+      text: `!profanity reset ${GROUP}`,
+    }),
+  );
+
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'link'), 1);
+  assert.equal(db.profanity.getViolationCount(GROUP, MEMBER), 1);
+
+  db.runes.resetViolation = () => {
+    throw new Error('injected reset database failure');
+  };
+  await handler.processMessage(
+    socket,
+    makeMessage({
+      id: 'MALICE-RUNE-RESET-DB-FAILURE',
+      chat: GROUP,
+      sender: ADMIN,
+      text: `!spamrune reset ${MEMBER}`,
+    }),
+  );
+
+  assert.deepEqual(
+    socket.sent.filter(({ content }) => content.react).map(({ content }) => content.react.text),
+    ['⚠️', '⚠️', '❌'],
+  );
+  const ownerPayloads = socket.sent.filter(({ jid, content }) => jid === OWNER && !content.react);
+  assert.equal(ownerPayloads.filter(({ content }) => /OUTCOME: USAGE/.test(content.text)).length, 2);
+  assert.equal(ownerPayloads.filter(({ content }) => /OUTCOME: FAILURE/.test(content.text)).length, 1);
+});
+
+test('MALICE classifies the existing invalid mode instruction as usage', async (t) => {
+  const { db, socket, handler } = createHarness(t, { commands: [modeCommand] });
+  db.setSetting(MALICE_SETTING_KEY, true);
+
+  await handler.processMessage(
+    socket,
+    makeMessage({ id: 'MALICE-MODE-USAGE', chat: OWNER, text: '!mode invalid' }),
+  );
+
+  assert.deepEqual(
+    socket.sent.filter(({ content }) => content.react).map(({ content }) => content.react.text),
+    ['⚠️'],
+  );
+  const ownerPayloads = socket.sent.filter(({ jid, content }) => jid === OWNER && !content.react);
+  assert.equal(ownerPayloads.length, 2);
+  assert.match(ownerPayloads[0].content.text, /OUTCOME: USAGE/);
+  assert.match(ownerPayloads[1].content.text, /not a known mode/);
+});
+
+test('MALICE forwards the existing generic execution failure response to the owner', async (t) => {
+  const command = makeCommand({
+    async execute() {
+      throw new Error('internal failure');
+    },
+  });
+  const { db, socket, handler } = createHarness(t, { commands: [command] });
+  db.setSetting(MALICE_SETTING_KEY, true);
+
+  await handler.processMessage(socket, makeMessage({ id: 'MALICE-GENERIC-FAILURE' }));
+
+  assert.deepEqual(
+    socket.sent.filter(({ content }) => content.react).map(({ content }) => content.react.text),
+    ['❌'],
+  );
+  const ownerPayloads = socket.sent.filter(({ jid }) => jid === OWNER);
+  assert.equal(ownerPayloads.length, 2);
+  assert.equal(ownerPayloads[0].jid, OWNER);
+  assert.match(ownerPayloads[0].content.text, /OUTCOME: FAILURE/);
+  assert.equal(ownerPayloads[1].jid, OWNER);
+  assert.match(
+    ownerPayloads[1].content.text,
+    /The curse collapsed before completion\. Nothing was silently accepted\./,
+  );
+  assert.doesNotMatch(socket.sent[1].content.text, /internal failure/);
+});
+
+test('MALICE reacts to a successful command with no captured response', async (t) => {
+  const command = makeCommand({ async execute() {} });
+  const { db, socket, handler } = createHarness(t, { commands: [command] });
+  db.setSetting(MALICE_SETTING_KEY, true);
+  const message = makeMessage({ id: 'MALICE-EMPTY-SUCCESS' });
+
+  await handler.processMessage(socket, message);
+
+  assert.equal(socket.sent.length, 1);
+  assert.deepEqual(socket.sent[0], {
+    jid: MEMBER,
+    content: { react: { text: '✅', key: message.key } },
+    options: {},
+  });
+});
+
+test('MALICE usage markers cannot change a finalized outcome', async (t) => {
+  let invocationContext;
+  const command = makeCommand({
+    async execute(ctx) {
+      invocationContext = ctx;
+    },
+  });
+  const { db, socket, handler } = createHarness(t, { commands: [command] });
+  db.setSetting(MALICE_SETTING_KEY, true);
+
+  await handler.processMessage(socket, makeMessage({ id: 'MALICE-FINAL-OUTCOME' }));
+
+  const feedback = handler.commandFeedback.get(invocationContext);
+  assert.equal(feedback.outcome, 'success');
+  invocationContext.markUsage();
+  assert.equal(feedback.outcome, 'success');
+  assert.deepEqual(
+    socket.sent.filter(({ content }) => content.react).map(({ content }) => content.react.text),
+    ['✅'],
+  );
+});
+
+test('MALICE drops late ctx.reply calls after finalization', async (t) => {
+  let invocationContext;
+  const command = makeCommand({
+    async execute(ctx) {
+      invocationContext = ctx;
+    },
+  });
+  const { db, socket, handler } = createHarness(t, { commands: [command] });
+  db.setSetting(MALICE_SETTING_KEY, true);
+
+  await handler.processMessage(socket, makeMessage({ id: 'MALICE-LATE-REPLY' }));
+  const sentBeforeLateReply = socket.sent.length;
+
+  invocationContext.markUsage();
+  await invocationContext.reply('late response');
+
+  assert.equal(socket.sent.length, sentBeforeLateReply);
+  assert.equal(socket.sent.some(({ jid }) => jid === OWNER), false);
+});
+
+test('MALICE drops late ctx.replyContent calls after finalization', async (t) => {
+  let invocationContext;
+  const command = makeCommand({
+    async execute(ctx) {
+      invocationContext = ctx;
+    },
+  });
+  const { db, socket, handler } = createHarness(t, { commands: [command] });
+  db.setSetting(MALICE_SETTING_KEY, true);
+
+  await handler.processMessage(socket, makeMessage({ id: 'MALICE-LATE-RICH-REPLY' }));
+  const sentBeforeLateReply = socket.sent.length;
+
+  invocationContext.markUsage();
+  await invocationContext.replyContent({
+    image: { url: 'https://example.test/late.png' },
+    caption: 'late rich response',
+  });
+
+  assert.equal(socket.sent.length, sentBeforeLateReply);
+  assert.equal(socket.sent.some(({ jid }) => jid === OWNER), false);
+});
+
+test('MALICE keeps the enabled state captured when a command invocation starts', async (t) => {
+  for (const { initial, changed, expectedReaction, expectedPublicReply } of [
+    { initial: true, changed: false, expectedReaction: true, expectedPublicReply: false },
+    { initial: false, changed: true, expectedReaction: false, expectedPublicReply: true },
+  ]) {
+    let release;
+    let started;
+    const executionStarted = new Promise((resolve) => {
+      started = resolve;
+    });
+    const executionGate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const command = makeCommand({
+      async execute(ctx) {
+        await ctx.reply('state-bound response');
+        started();
+        await executionGate;
+      },
+    });
+    const { db, socket, handler } = createHarness(t, { commands: [command] });
+    db.setSetting(MALICE_SETTING_KEY, initial);
+    const processing = handler.processMessage(
+      socket,
+      makeMessage({ id: `MALICE-SETTING-${initial}` }),
+    );
+    await executionStarted;
+    db.setSetting(MALICE_SETTING_KEY, changed);
+    release();
+    await processing;
+
+    assert.equal(
+      socket.sent.filter(({ content }) => content.react).length,
+      expectedReaction ? 1 : 0,
+    );
+    assert.equal(
+      socket.sent.some(({ content }) => content.text === 'state-bound response'),
+      expectedPublicReply,
+    );
+  }
+});
+
+test('MALICE does not react to ordinary messages or unknown commands', async (t) => {
+  const { db, socket, handler } = createHarness(t);
+  db.setSetting(MALICE_SETTING_KEY, true);
+
+  await handler.processMessage(socket, makeMessage({ id: 'MALICE-ORDINARY', text: 'hello there' }));
+  await handler.processMessage(socket, makeMessage({ id: 'MALICE-UNKNOWN', text: '!notRegistered' }));
+
+  assert.equal(socket.sent.filter(({ content }) => content.react).length, 0);
+});
+
+test('MALICE timeout reacts as failure once and ignores late command completion', async (t) => {
+  let started;
+  const executionStarted = new Promise((resolve) => {
+    started = resolve;
+  });
+  const command = makeCommand({
+    async execute(ctx) {
+      started();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await ctx.reply('late completion');
+    },
+  });
+  const { db, socket, handler } = createHarness(t, {
+    commands: [command],
+    config: { executionTimeoutMs: 10 },
+  });
+  db.setSetting(MALICE_SETTING_KEY, true);
+  const message = makeMessage({ id: 'MALICE-TIMEOUT' });
+  const processing = handler.processMessage(socket, message);
+  await executionStarted;
+  await processing;
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  const reactions = socket.sent.filter(({ content }) => content.react);
+  assert.equal(reactions.length, 1);
+  assert.deepEqual(reactions[0], {
+    jid: MEMBER,
+    content: { react: { text: '❌', key: message.key } },
+    options: {},
+  });
+  const ownerPayloads = socket.sent.filter(({ jid }) => jid === OWNER);
+  assert.equal(ownerPayloads.length, 2);
+  assert.match(ownerPayloads[0].content.text, /OUTCOME: FAILURE/);
+  assert.match(ownerPayloads[1].content.text, /execution limit/);
+  assert.equal(socket.sent.some(({ content }) => content.text === 'late completion'), false);
+});
+
+test('MALICE reaction failure is logged without preventing owner feedback', async (t) => {
+  const command = makeCommand({
+    async execute(ctx) {
+      ctx.markUsage();
+      await ctx.reply('Existing instruction');
+    },
+  });
+  const { db, socket, handler } = createHarness(t, { commands: [command] });
+  db.setSetting(MALICE_SETTING_KEY, true);
+  const sendMessage = socket.sendMessage.bind(socket);
+  let reactionAttempts = 0;
+  socket.sendMessage = async (jid, content, options = {}) => {
+    if (content.react) {
+      reactionAttempts += 1;
+      throw new Error('reaction delivery unavailable');
+    }
+    return sendMessage(jid, content, options);
+  };
+
+  await assert.doesNotReject(
+    handler.processMessage(socket, makeMessage({ id: 'MALICE-REACTION-FAILURE' })),
+  );
+  assert.equal(reactionAttempts, 1);
+  const ownerPayloads = socket.sent.filter(({ jid }) => jid === OWNER);
+  assert.equal(ownerPayloads.length, 2);
+  assert.match(ownerPayloads[0].content.text, /OUTCOME: USAGE/);
+  assert.equal(ownerPayloads[1].content.text, 'Existing instruction');
+});
+
+test('MALICE delayed usage responses retain each invocation context', async (t) => {
+  const command = makeCommand({
+    async execute(ctx) {
+      ctx.markUsage();
+      await new Promise((resolve) => setTimeout(resolve, ctx.senderJid === MEMBER ? 15 : 1));
+      await ctx.reply(`response:${ctx.message.key.id}:${ctx.senderJid}`);
+    },
+  });
+  const { db, socket, handler } = createHarness(t, {
+    commands: [command],
+    groupMeta: makeGroupMeta(),
+  });
+  db.setSetting(MALICE_SETTING_KEY, true);
+
+  await Promise.all([
+    handler.processMessage(
+      socket,
+      makeMessage({ id: 'DELAY-MEMBER', chat: GROUP, sender: MEMBER, text: '!echo wait' }),
+    ),
+    handler.processMessage(
+      socket,
+      makeMessage({ id: 'DELAY-ADMIN', chat: GROUP, sender: ADMIN, text: '!echo wait' }),
+    ),
+  ]);
+
+  const ownerPayloads = socket.sent.filter(({ jid }) => jid === OWNER);
+  assert.equal(ownerPayloads.length, 4);
+  for (const [sender, messageId] of [[MEMBER, 'DELAY-MEMBER'], [ADMIN, 'DELAY-ADMIN']]) {
+    const headerIndex = ownerPayloads.findIndex(({ content }) =>
+      content.text?.includes(`INITIATOR: ${sender}`));
+    assert.notEqual(headerIndex, -1);
+    assert.equal(
+      ownerPayloads[headerIndex + 1].content.text,
+      `response:${messageId}:${sender}`,
+    );
+  }
+});
+
+test('MALICE owner delivery failures are logged without escaping command execution', async (t) => {
+  const command = makeCommand({
+    async execute(ctx) {
+      ctx.markUsage();
+      await ctx.reply('Existing instruction');
+    },
+  });
+  const { db, socket, handler } = createHarness(t, { commands: [command] });
+  db.setSetting(MALICE_SETTING_KEY, true);
+  socket.sendMessage = async (jid, content, options = {}) => {
+    if (jid === OWNER) throw new Error('owner delivery unavailable');
+    socket.sent.push({ jid, content, options });
+    return { key: { id: `sent-${socket.sent.length}` } };
+  };
+
+  await assert.doesNotReject(
+    handler.processMessage(socket, makeMessage({ id: 'MALICE-OWNER-FAILURE' })),
+  );
+  assert.deepEqual(
+    socket.sent.filter(({ content }) => content.react).map(({ content }) => content.react.text),
+    ['⚠️'],
+  );
+  assert.equal(socket.sent.filter(({ jid }) => jid === OWNER).length, 0);
+});
+
 test('permission failures are reported before command execution', async (t) => {
   let executed = false;
   const command = makeCommand({
@@ -650,6 +1625,39 @@ test('permission failures are reported before command execution', async (t) => {
   assert.equal(executed, false);
   assert.match(socket.sent[0].content.text, /AUTHORITY DENIED/);
   assert.match(socket.sent[0].content.text, /Sovereign owner/);
+});
+
+test('MALICE owner command works in DMs and groups while non-owners are denied', async (t) => {
+  const { db, socket, handler } = createHarness(t, { commands: [maliceCommand] });
+
+  await handler.processMessage(
+    socket,
+    makeMessage({ id: 'MALICE-DM', chat: OWNER, text: '!malice on' }),
+  );
+  assert.equal(db.getSettingBool('malice_enabled', false), true);
+  assert.match(socket.sent.at(-1).content.text, /GLOBAL STATUS: ON/);
+
+  const groupStatusMessage = makeMessage({
+    id: 'MALICE-GROUP',
+    chat: GROUP,
+    sender: OWNER,
+    text: '!feedback status',
+  });
+  await handler.processMessage(socket, groupStatusMessage);
+  assert.deepEqual(socket.sent.at(-1), {
+    jid: GROUP,
+    content: { react: { text: '✅', key: groupStatusMessage.key } },
+    options: {},
+  });
+
+  const reactionCount = socket.sent.filter(({ content }) => content.react).length;
+  await handler.processMessage(
+    socket,
+    makeMessage({ id: 'MALICE-NONOWNER', chat: MEMBER, text: '!malice off' }),
+  );
+  assert.equal(db.getSettingBool('malice_enabled', false), true);
+  assert.match(socket.sent.at(-1).content.text, /AUTHORITY DENIED/);
+  assert.equal(socket.sent.filter(({ content }) => content.react).length, reactionCount);
 });
 
 test('botAdmin commands fail when the bot is not an admin', async (t) => {
@@ -1757,4 +2765,41 @@ test('silence and unsilence commands resolve mention and reply targets through t
   };
   await handler.processMessage(socket, unsilenceReply);
   assert.equal(db.individualSilences.getActive(GROUP, [MEMBER]), null);
+});
+
+test('MALICE classifies malformed silence arguments as usage', async (t) => {
+  const { db, socket, handler } = createHarness(t, {
+    commands: [silenceCommand, unsilenceCommand],
+    groupMeta: makeGroupMeta(true),
+  });
+  db.setSetting(MALICE_SETTING_KEY, true);
+
+  const invalidDuration = makeMessage({
+    id: 'MALICE-SILENCE-BAD-DURATION',
+    chat: GROUP,
+    sender: ADMIN,
+    text: '',
+  });
+  invalidDuration.message = {
+    extendedTextMessage: {
+      text: '!silence @111 tomorrow',
+      contextInfo: { mentionedJid: [MEMBER] },
+    },
+  };
+  await handler.processMessage(socket, invalidDuration);
+
+  const missingTarget = makeMessage({
+    id: 'MALICE-UNSILENCE-MISSING-TARGET',
+    chat: GROUP,
+    sender: ADMIN,
+    text: '!unsilence',
+  });
+  await handler.processMessage(socket, missingTarget);
+
+  const reactions = socket.sent.filter(({ content }) => content.react);
+  assert.deepEqual(reactions.map(({ content }) => content.react.text), ['⚠️', '⚠️']);
+  const ownerPayloads = socket.sent.filter(({ jid }) => jid === OWNER);
+  assert.equal(ownerPayloads.filter(({ content }) => /OUTCOME: USAGE/.test(content.text)).length, 2);
+  assert.ok(ownerPayloads.some(({ content }) => /Duration must be/.test(content.text)));
+  assert.ok(ownerPayloads.some(({ content }) => /Mention the target|reply to their message/.test(content.text)));
 });

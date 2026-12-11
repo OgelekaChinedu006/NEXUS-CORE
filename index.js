@@ -29,10 +29,22 @@ export function createShutdownOnce(run, logger) {
   let shutdownPromise = null;
   return (...args) => {
     if (shutdownPromise) {
-      logger.warn('Shutdown already in progress.');
+      try {
+        logger?.warn?.('Shutdown already in progress.');
+      } catch {
+        // Shutdown admission must not depend on logging.
+      }
       return shutdownPromise;
     }
-    shutdownPromise = Promise.resolve().then(() => run(...args));
+    shutdownPromise = Promise.resolve()
+      .then(() => run(...args))
+      .then((result) => {
+        if (result?.shutdownAborted) shutdownPromise = null;
+        return result;
+      }, (error) => {
+        shutdownPromise = null;
+        throw error;
+      });
     return shutdownPromise;
   };
 }
@@ -48,26 +60,54 @@ export async function runShutdownOperations({
   logger,
   exit = process.exit,
 } = {}) {
-  logger.info(`${signal} received; releasing the vessel gracefully.`);
+  try {
+    logger?.info?.(`${signal} received; releasing the vessel gracefully.`);
+  } catch {
+    // Shutdown must continue even if logging fails.
+  }
   const attempt = async (label, operation) => {
     try {
-      await operation();
+      return { ok: true, value: await operation() };
     } catch (error) {
-      logger.error(
-        `${label} failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      try {
+        logger?.error?.(
+          `${label} failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      } catch {
+        // Shutdown must continue even if logging fails.
+      }
+      return { ok: false, error };
     }
   };
 
-  try {
-    await attempt('Handler shutdown', () => handler?.shutdown());
-    await attempt('Sound sticker shutdown', () => soundSticker?.dispose());
-    await attempt('Connection shutdown', () => connection?.stop());
-  } finally {
-    await attempt('Database close', () => closeDatabase?.());
-    await attempt('Instance lock release', () => releaseLock?.());
-    exit(exitCode);
+  await attempt('Handler shutdown', () => handler?.shutdown());
+  await attempt('Sound sticker shutdown', () => soundSticker?.dispose());
+  await attempt('Connection shutdown', () => connection?.stop());
+  const database = await attempt('Database close', () => closeDatabase?.());
+  if (!database.ok && database.error?.code === 'MAINTENANCE_TERMINATION_UNCONFIRMED') {
+    return { ok: false, shutdownAborted: true };
   }
+  if (database.value?.ok === false) {
+    try {
+      logger?.error?.(
+        `Database shutdown checkpoint failed: ${database.value.checkpoint?.error?.message || 'no details returned'}`,
+      );
+    } catch {
+      // Checkpoint status is returned to the caller even if logging fails.
+    }
+  }
+  if (database.value?.terminationError) {
+    try {
+      logger?.error?.(
+        `Maintenance worker termination reported an error before exit confirmation: ${database.value.terminationError.message}`,
+      );
+    } catch {
+      // The worker exit result remains authoritative if logging fails.
+    }
+  }
+  await attempt('Instance lock release', () => releaseLock?.());
+  exit(exitCode);
+  return { ok: true, shutdownAborted: false };
 }
 
 async function main() {
@@ -90,7 +130,7 @@ async function main() {
     handler,
     soundSticker: services?.soundSticker,
     connection,
-    closeDatabase: () => db?.close(),
+    closeDatabase: () => db?.closeAsync(),
     releaseLock: () => lock.release(),
     logger,
   }), logger);
@@ -106,9 +146,14 @@ async function main() {
   });
 
   try {
-    db = new NexusDatabase(config.dbPath);
+    db = await NexusDatabase.open(config.dbPath);
     const registry = await loadCommands(config.commandsDir, logger);
     services = createServices(config, logger);
+    try {
+      await services.soundSticker?.cleanupOrphanedWorkDirs?.();
+    } catch (error) {
+      logger.warn(`Startup temporary-file cleanup failed: ${error.message}`);
+    }
     connection = new ConnectionManager({
       config,
       logger,
@@ -145,7 +190,7 @@ async function main() {
     lock.release();
     await services?.soundSticker?.dispose();
     try {
-      db?.close();
+      await db?.closeAsync();
     } catch {
       // Best-effort close after a failed start.
     }

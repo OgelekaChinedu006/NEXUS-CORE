@@ -1,4 +1,4 @@
-import { CommandError } from '../../lib/helpers.js';
+import { commandUsageError } from '../../lib/helpers.js';
 import {
   HORUS_ERASE_SETTING,
   HORUS_VANISH_SETTING,
@@ -39,7 +39,7 @@ export default {
 
     if (action === 'vanish' || action === 'erase' || action === 'joint') {
       if (toggle !== 'on' && toggle !== 'off') {
-        throw new CommandError(`Use ${ctx.prefix}horus ${action} on|off.`);
+        throw commandUsageError(`Use ${ctx.prefix}horus ${action} on|off.`);
       }
       const enabled = toggle === 'on';
       if (action === 'joint') {
@@ -58,7 +58,7 @@ export default {
       return;
     }
 
-    throw new CommandError(
+    throw commandUsageError(
       'Use status, vanish on|off, erase on|off or joint on|off.',
     );
   },

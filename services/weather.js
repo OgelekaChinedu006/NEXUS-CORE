@@ -1,5 +1,5 @@
 import { fetchJson } from '../lib/http.js';
-import { CommandError } from '../lib/helpers.js';
+import { CommandError, commandUsageError } from '../lib/helpers.js';
 
 const WEATHER_CODES = {
   0: 'clear sky',
@@ -48,7 +48,7 @@ export class WeatherService {
       timeoutMs: this.config.timeoutMs,
     });
     const result = data?.results?.[0];
-    if (!result) throw new CommandError('That place is not bound to any coordinates.');
+    if (!result) throw commandUsageError('That place is not bound to any coordinates.');
     return {
       name: result.name,
       admin: result.admin1 || '',

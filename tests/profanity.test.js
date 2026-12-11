@@ -322,28 +322,87 @@ test('invalid arguments and missing reset target are refused', async (t) => {
   const db = freshDb(t);
   db.ensureGroup(GROUP, 'Domain');
   const badMode = commandCtx(db, { args: ['banish'] });
-  await assert.rejects(() => executeProfanityCommand(badMode.ctx), /Unknown profanity argument "banish"/);
+  await assert.rejects(() => executeProfanityCommand(badMode.ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /Unknown profanity argument "banish"/);
+    return true;
+  });
   const leftoverMode = commandCtx(db, { args: ['mode', 'grace'] });
-  await assert.rejects(() => executeProfanityCommand(leftoverMode.ctx), /Unknown profanity argument "mode"/);
+  await assert.rejects(() => executeProfanityCommand(leftoverMode.ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /Unknown profanity argument "mode"/);
+    return true;
+  });
   const badPunish = commandCtx(db, { args: ['punish', 'ban'] });
-  await assert.rejects(() => executeProfanityCommand(badPunish.ctx), /kick/);
+  await assert.rejects(() => executeProfanityCommand(badPunish.ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /kick/);
+    return true;
+  });
   const unknown = commandCtx(db, { args: ['explode'] });
-  await assert.rejects(() => executeProfanityCommand(unknown.ctx), CommandError);
+  await assert.rejects(() => executeProfanityCommand(unknown.ctx), (error) => {
+    assert.equal(error instanceof CommandError, true);
+    assert.equal(error.code, 'COMMAND_USAGE');
+    return true;
+  });
   const reset = commandCtx(db, { args: ['reset'] });
-  await assert.rejects(() => executeProfanityCommand(reset.ctx), /Mention a soul/);
+  await assert.rejects(() => executeProfanityCommand(reset.ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /Mention a soul/);
+    return true;
+  });
 });
 
 test('configuration is admin-only and group-only', async (t) => {
   const db = freshDb(t);
   db.ensureGroup(GROUP, 'Domain');
   const member = commandCtx(db, { isAdmin: false, senderJid: MEMBER, args: ['on'] });
-  await assert.rejects(() => executeProfanityCommand(member.ctx), /group admins/);
+  await assert.rejects(() => executeProfanityCommand(member.ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_ERROR');
+    assert.match(error.message, /group admins/);
+    return true;
+  });
   const memberMode = commandCtx(db, { isAdmin: false, senderJid: MEMBER, args: ['grace'] });
   await assert.rejects(() => executeProfanityCommand(memberMode.ctx), /group admins/);
   const dm = commandCtx(db, { isGroup: false, isOwner: true, args: ['on'] });
   await assert.rejects(() => executeProfanityCommand(dm.ctx), /inside a group/);
   const dmMode = commandCtx(db, { isGroup: false, isOwner: true, args: ['exile'] });
   await assert.rejects(() => executeProfanityCommand(dmMode.ctx), /inside a group/);
+});
+
+test('profanity database failures remain operational failures', async (t) => {
+  const db = freshDb(t);
+  db.ensureGroup(GROUP, 'Domain');
+  const { ctx } = commandCtx(db, { args: ['on'] });
+  db.profanity.setSetting = () => {
+    throw new Error('injected database failure');
+  };
+
+  await assert.rejects(() => executeProfanityCommand(ctx), (error) => {
+    assert.notEqual(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /injected database failure/);
+    return true;
+  });
+});
+
+test('profanity reset rejects non-user JIDs as usage without clearing state', async (t) => {
+  const db = freshDb(t);
+  db.ensureGroup(GROUP, 'Domain');
+  db.profanity.incrementViolation(GROUP, MEMBER);
+  const resetViolation = db.profanity.resetViolation.bind(db.profanity);
+  let resetCalls = 0;
+  db.profanity.resetViolation = (...args) => {
+    resetCalls += 1;
+    return resetViolation(...args);
+  };
+  const { ctx } = commandCtx(db, { args: ['reset', GROUP] });
+
+  await assert.rejects(() => executeProfanityCommand(ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    return true;
+  });
+  assert.equal(resetCalls, 0);
+  assert.equal(db.profanity.getViolationCount(GROUP, MEMBER), 1);
 });
 
 test('direct mode tokens set mercy, grace and exile without a mode keyword', async (t) => {

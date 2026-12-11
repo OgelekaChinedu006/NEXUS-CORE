@@ -1,5 +1,6 @@
 import { fullFrame } from '../../lib/formatter.js';
 import { apiFailure, cleanReason, findParticipant, moderationTarget } from '../../lib/command-utils.js';
+import { canonicalUserJid } from '../../lib/identity.js';
 import { removeParticipant } from '../../lib/moderation.js';
 
 export default {
@@ -12,25 +13,31 @@ export default {
   async execute(ctx) {
     const target = moderationTarget(ctx);
     if (!findParticipant(ctx.groupMeta, target)) {
+      ctx.markUsage?.();
       await ctx.reply(fullFrame('☠️ NO SUCH SOUL', ['That soul is not present in this domain.']));
       return;
     }
+    const canonicalTarget = canonicalUserJid(ctx.groupMeta, target) || target;
     const reason = cleanReason(ctx.argsText, 'Exiled by the throne.');
-    ctx.db.banFromGroup(ctx.chatJid, target, reason, ctx.senderJid);
+    ctx.db.banFromGroup(ctx.chatJid, canonicalTarget, reason, ctx.senderJid);
     try {
-      await removeParticipant({ sock: ctx.sock, groupJid: ctx.chatJid, targetJid: target });
+      await removeParticipant({
+        sock: ctx.sock,
+        groupJid: ctx.chatJid,
+        targetJid: canonicalTarget,
+      });
     } catch (error) {
       ctx.logger.warn(`Exile kick failed: ${error.message}`);
       throw apiFailure('exile', error);
     }
-    ctx.db.logModeration(ctx.chatJid, 'exile', target, ctx.senderJid, reason);
+    ctx.db.logModeration(ctx.chatJid, 'exile', canonicalTarget, ctx.senderJid, reason);
     await ctx.reply(
       fullFrame('🚫 EXILE', [
-        `🩸 SOUL BANISHED: @${target.split('@')[0]}`,
+        `🩸 SOUL BANISHED: @${canonicalTarget.split('@')[0]}`,
         `⛓ REASON: ${reason}`,
         '☠️ The gate will reject them if they return.',
       ]),
-      { mentions: [target] },
+      { mentions: [canonicalTarget] },
     );
   },
 };

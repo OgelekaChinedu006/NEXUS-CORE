@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { loadCommands } from '../lib/registry.js';
 import { createLogger } from '../lib/logger.js';
-import { NexusDatabase } from '../lib/database.js';
+import { MALICE_SETTING_KEY, NexusDatabase } from '../lib/database.js';
 import { CommandError } from '../lib/helpers.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -17,7 +19,7 @@ const PRIORITY_COMMANDS = [
   'malevolent', 'profanity', 'overwhelm', 'vigil', 'judgment', 'welcome', 'departure',
   'linkrune', 'mentionrune', 'spamrune', 'botrune', 'callrune', 'mediarune',
   'farewell', 'law', 'doctrine',
-  'regime', 'edictor', 'bind', 'unbind', 'mode', 'reawaken', 'alliance', 'absence',
+  'regime', 'edictor', 'bind', 'unbind', 'mode', 'reawaken', 'alliance', 'absence', 'malice',
 ];
 
 let registryPromise;
@@ -72,6 +74,7 @@ function context(overrides = {}) {
     connection: {},
     registry: null,
     logger,
+    markUsage: () => {},
     reply: async (text, options = {}) => {
       replies.push({ text, options });
       return { ok: true };
@@ -380,6 +383,114 @@ test('bind and unbind manage sudo users without blessing the owner or bot', asyn
   assert.match(replies.at(-1).text, /BOUND USERS/);
 });
 
+test('operator and alliance commands reject trailing arguments without mutating state', async (t) => {
+  const db = new NexusDatabase(':memory:');
+  t.after(() => db.close());
+  const loaded = await registry();
+  const isUsage = (error) => error instanceof CommandError && error.code === 'COMMAND_USAGE';
+  const target = 'member@s.whatsapp.net';
+
+  const bind = loaded.get('bind');
+  const malformedBind = context({
+    db,
+    isOwner: true,
+    args: [target, 'extra'],
+    targetJid: target,
+  });
+  await assert.rejects(() => bind.execute(malformedBind.ctx), isUsage);
+  assert.equal(db.isOperator(target), false);
+
+  const unbind = loaded.get('unbind');
+  db.addOperator(target, 'owner@s.whatsapp.net');
+  const malformedUnbind = context({
+    db,
+    isOwner: true,
+    args: [target, 'extra'],
+    targetJid: target,
+  });
+  await assert.rejects(() => unbind.execute(malformedUnbind.ctx), isUsage);
+  assert.equal(db.isOperator(target), true);
+
+  const alliance = loaded.get('alliance');
+  const malformedList = context({ db, args: ['list', 'extra'] });
+  await assert.rejects(() => alliance.execute(malformedList.ctx), isUsage);
+
+  const malformedAdd = context({
+    db,
+    args: ['add', target, 'extra'],
+    targetJid: target,
+  });
+  await assert.rejects(() => alliance.execute(malformedAdd.ctx), isUsage);
+  assert.equal(db.isAlly(malformedAdd.ctx.chatJid, target), false);
+
+  db.addAlly(malformedAdd.ctx.chatJid, target, malformedAdd.ctx.senderJid);
+  const malformedRemove = context({
+    db,
+    args: ['remove', target, 'extra'],
+    targetJid: target,
+  });
+  await assert.rejects(() => alliance.execute(malformedRemove.ctx), isUsage);
+  assert.equal(db.isAlly(malformedRemove.ctx.chatJid, target), true);
+});
+
+test('reply-target operator and alliance commands reject trailing arguments but retain valid forms', async (t) => {
+  const db = new NexusDatabase(':memory:');
+  t.after(() => db.close());
+  const loaded = await registry();
+  const target = 'member@s.whatsapp.net';
+  const isUsage = (error) => error instanceof CommandError && error.code === 'COMMAND_USAGE';
+  const replyToTarget = { participant: target };
+
+  const malformedBind = context({
+    db,
+    isOwner: true,
+    args: ['extra'],
+    targetJid: target,
+    quoted: replyToTarget,
+  });
+  await assert.rejects(() => loaded.get('bind').execute(malformedBind.ctx), isUsage);
+  assert.equal(db.isOperator(target), false);
+  assert.equal(malformedBind.replies.length, 0);
+
+  const validBind = context({ db, isOwner: true, targetJid: target, quoted: replyToTarget });
+  await loaded.get('bind').execute(validBind.ctx);
+  assert.equal(db.isOperator(target), true);
+
+  const malformedUnbind = context({
+    db,
+    isOwner: true,
+    args: ['extra'],
+    targetJid: target,
+    quoted: replyToTarget,
+  });
+  await assert.rejects(() => loaded.get('unbind').execute(malformedUnbind.ctx), isUsage);
+  assert.equal(db.isOperator(target), true);
+  assert.equal(malformedUnbind.replies.length, 0);
+
+  const validUnbind = context({ db, isOwner: true, targetJid: target, quoted: replyToTarget });
+  await loaded.get('unbind').execute(validUnbind.ctx);
+  assert.equal(db.isOperator(target), false);
+
+  const malformedAlliance = context({
+    db,
+    args: ['add', 'extra'],
+    targetJid: target,
+    quoted: replyToTarget,
+  });
+  await assert.rejects(() => loaded.get('alliance').execute(malformedAlliance.ctx), isUsage);
+  assert.equal(db.isAlly(malformedAlliance.ctx.chatJid, target), false);
+  assert.equal(malformedAlliance.replies.length, 0);
+
+  const validAlliance = context({
+    db,
+    args: ['add'],
+    targetJid: target,
+    quoted: replyToTarget,
+  });
+  await loaded.get('alliance').execute(validAlliance.ctx);
+  assert.equal(db.isAlly(validAlliance.ctx.chatJid, target), true);
+});
+
 test('legacy sudo and edictor aliases stay compatible and owner-protected', async (t) => {
   const db = new NexusDatabase(':memory:');
   t.after(() => db.close());
@@ -484,6 +595,112 @@ test('absence toggles the handler flag and rewrites the notice', async (t) => {
   assert.equal(db.getSettingBool('absence_enabled'), false);
 });
 
+test('malice registers its feedback alias as an owner-only SOVEREIGN command', async () => {
+  const loaded = await registry();
+  const command = loaded.get('malice');
+
+  assert.ok(command);
+  assert.equal(loaded.get('feedback'), command);
+  assert.deepEqual(command.aliases, ['feedback']);
+  assert.equal(command.category, 'sovereign');
+  assert.deepEqual(command.permissions, ['owner']);
+});
+
+test('edict marks its missing-message instruction as usage', async () => {
+  const loaded = await registry();
+  let usageMarked = false;
+  const { ctx, replies } = context({
+    argsText: '',
+    markUsage: () => {
+      usageMarked = true;
+    },
+  });
+
+  await loaded.get('edict').execute(ctx);
+
+  assert.equal(usageMarked, true);
+  assert.match(replies[0].text, /EMPTY EDICT/);
+  assert.match(replies[0].text, /Speak the words you want the domain to hear/);
+});
+
+test('malice handles status, toggles, repeated states and invalid usage', async (t) => {
+  const db = new NexusDatabase(':memory:');
+  t.after(() => db.close());
+  const loaded = await registry();
+  const command = loaded.get('malice');
+  const { ctx, replies } = context({ db, isOwner: true });
+
+  let maliceWrites = 0;
+  const setSetting = db.setSetting.bind(db);
+  db.setSetting = (key, value) => {
+    if (key === MALICE_SETTING_KEY) maliceWrites += 1;
+    return setSetting(key, value);
+  };
+
+  assert.equal(db.getSettingBool(MALICE_SETTING_KEY, false), false);
+
+  ctx.args = ['status'];
+  await command.execute(ctx);
+  assert.match(replies.at(-1).text, /GLOBAL STATUS: OFF/);
+  assert.match(replies.at(-1).text, /SCOPE: GLOBAL/);
+
+  ctx.args = ['on'];
+  await command.execute(ctx);
+  assert.equal(db.getSettingBool(MALICE_SETTING_KEY, false), true);
+  assert.equal(maliceWrites, 1);
+
+  await command.execute(ctx);
+  assert.equal(db.getSettingBool(MALICE_SETTING_KEY, false), true);
+  assert.equal(maliceWrites, 1);
+  assert.match(replies.at(-1).text, /already ON/);
+
+  ctx.args = ['off'];
+  await command.execute(ctx);
+  assert.equal(db.getSettingBool(MALICE_SETTING_KEY, false), false);
+  assert.equal(maliceWrites, 2);
+
+  await command.execute(ctx);
+  assert.equal(db.getSettingBool(MALICE_SETTING_KEY, false), false);
+  assert.equal(maliceWrites, 2);
+  assert.match(replies.at(-1).text, /already OFF/);
+
+  ctx.args = [];
+  await command.execute(ctx);
+  assert.match(replies.at(-1).text, /!malice <on\|off\|status>/);
+
+  ctx.args = ['invalid'];
+  await command.execute(ctx);
+  assert.match(replies.at(-1).text, /!feedback <on\|off\|status>/);
+
+  ctx.args = ['on', 'extra'];
+  await command.execute(ctx);
+  assert.equal(db.getSettingBool(MALICE_SETTING_KEY, false), false);
+  assert.match(replies.at(-1).text, /Usage:/);
+});
+
+test('malice command state persists after reopening the database', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-malice-command-'));
+  const filePath = path.join(directory, 'nexus.sqlite');
+  let db = new NexusDatabase(filePath);
+  t.after(() => {
+    db?.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  const loaded = await registry();
+  const command = loaded.get('malice');
+  const { ctx } = context({ db, isOwner: true });
+  ctx.args = ['on'];
+  await command.execute(ctx);
+  db.close();
+
+  db = new NexusDatabase(filePath);
+  assert.equal(db.getSettingBool(MALICE_SETTING_KEY, false), true);
+  const { ctx: statusCtx, replies } = context({ db, isOwner: true, args: ['status'] });
+  await command.execute(statusCtx);
+  assert.match(replies[0].text, /GLOBAL STATUS: ON/);
+});
+
 test('alliance grants and revokes ward immunity only for present members', async (t) => {
   const db = new NexusDatabase(':memory:');
   t.after(() => db.close());
@@ -511,6 +728,243 @@ test('alliance grants and revokes ward immunity only for present members', async
   await assert.rejects(() => command.execute(ctx), /not present/);
 });
 
+test('alliance and moderation commands resolve verified LID and phone aliases safely', async (t) => {
+  const db = new NexusDatabase(':memory:');
+  t.after(() => db.close());
+  const loaded = await registry();
+  const memberLid = 'member@lid';
+  const ownerLid = 'owner@lid';
+  const botLid = 'bot@lid';
+  const founderLid = 'founder@lid';
+  const groupMeta = {
+    owner: 'creator@s.whatsapp.net',
+    participants: [
+      { id: 'admin@lid', phoneNumber: 'admin@s.whatsapp.net', admin: 'admin' },
+      { id: memberLid, phoneNumber: 'member@s.whatsapp.net', admin: 'admin' },
+      { id: ownerLid, phoneNumber: 'owner@s.whatsapp.net', admin: 'superadmin' },
+      { id: botLid, phoneNumber: 'bot@s.whatsapp.net', admin: 'admin' },
+      { id: founderLid, phoneNumber: 'creator@s.whatsapp.net', admin: 'superadmin' },
+    ],
+  };
+  const calls = [];
+  const sock = {
+    async groupParticipantsUpdate(jid, targets, action) {
+      calls.push({ jid, targets, action });
+      return [];
+    },
+    async sendMessage() {
+      return { key: { id: 'notice' } };
+    },
+  };
+
+  const alliance = loaded.get('alliance');
+  const memberAlliance = context({
+    db,
+    groupMeta,
+    args: ['add', '@member'],
+    mentions: ['member@s.whatsapp.net'],
+    targetJid: 'member@s.whatsapp.net',
+  });
+  await alliance.execute(memberAlliance.ctx);
+  assert.equal(db.isAlly(memberAlliance.ctx.chatJid, memberLid), true);
+
+  for (const protectedAlias of [ownerLid, botLid]) {
+    const protectedAlliance = context({
+      db,
+      groupMeta,
+      args: ['add', protectedAlias],
+      targetJid: protectedAlias,
+    });
+    await assert.rejects(() => alliance.execute(protectedAlliance.ctx), (error) => {
+      assert.equal(error.code, 'COMMAND_ERROR');
+      return true;
+    });
+    assert.equal(db.isAlly(protectedAlliance.ctx.chatJid, protectedAlias), false);
+  }
+
+  const absentAlias = context({
+    db,
+    groupMeta,
+    args: ['add', 'unverified'],
+    targetJid: 'unverified@lid',
+  });
+  await assert.rejects(() => alliance.execute(absentAlias.ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    return true;
+  });
+
+  for (const [name, action] of [
+    ['cleave', 'remove'],
+    ['exile', 'remove'],
+    ['crush', 'demote'],
+  ]) {
+    const targetContext = context({
+      db,
+      groupMeta,
+      targetJid: 'member@s.whatsapp.net',
+      sock,
+    });
+    await loaded.get(name).execute(targetContext.ctx);
+    assert.deepEqual(calls.at(-1), {
+      jid: targetContext.ctx.chatJid,
+      targets: [memberLid],
+      action,
+    });
+  }
+
+  for (const protectedAlias of [ownerLid, founderLid, 'admin@lid']) {
+    const protectedTarget = context({
+      db,
+      groupMeta,
+      targetJid: protectedAlias,
+      sock,
+    });
+    await assert.rejects(
+      () => loaded.get('cleave').execute(protectedTarget.ctx),
+      (error) => {
+        assert.equal(error.code, 'COMMAND_ERROR');
+        return true;
+      },
+    );
+  }
+  assert.equal(calls.length, 3);
+});
+
+test('ambiguous participant aliases fail closed for alliance and moderation commands', async (t) => {
+  const db = new NexusDatabase(':memory:');
+  t.after(() => db.close());
+  const loaded = await registry();
+  const ownerAlias = 'owner@lid';
+  const ownerJid = 'owner@s.whatsapp.net';
+  const unrelated = 'unrelated@lid';
+  const ownerAliasMeta = {
+    owner: 'creator@s.whatsapp.net',
+    participants: [
+      { id: 'admin@s.whatsapp.net', admin: 'admin' },
+      { id: 'bot@s.whatsapp.net', admin: 'admin' },
+      { id: unrelated, lid: ownerAlias },
+      { id: ownerAlias, phoneNumber: ownerJid, admin: 'superadmin' },
+      { id: 'creator@s.whatsapp.net', admin: 'superadmin' },
+    ],
+  };
+  const calls = [];
+  const sock = {
+    async groupParticipantsUpdate(jid, targets, action) {
+      calls.push({ jid, targets, action });
+      return [];
+    },
+    async sendMessage() {
+      return { key: { id: 'notice' } };
+    },
+  };
+
+  const protectedAlliance = context({
+    db,
+    groupMeta: ownerAliasMeta,
+    args: ['add', ownerAlias],
+    targetJid: ownerAlias,
+  });
+  await assert.rejects(() => loaded.get('alliance').execute(protectedAlliance.ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_ERROR');
+    return true;
+  });
+  assert.equal(db.isAlly(protectedAlliance.ctx.chatJid, unrelated), false);
+
+  for (const name of ['cleave', 'exile', 'crush', 'condemn']) {
+    const protectedContext = context({
+      db,
+      groupMeta: ownerAliasMeta,
+      targetJid: ownerAlias,
+      sock,
+    });
+    await assert.rejects(() => loaded.get(name).execute(protectedContext.ctx), (error) => {
+      assert.equal(error.code, 'COMMAND_ERROR');
+      return true;
+    });
+  }
+  assert.equal(calls.length, 0);
+  assert.equal(db.isBannedFromGroup('120363000000000000@g.us', ownerAlias), false);
+  assert.equal(db.countWarnings('120363000000000000@g.us', ownerAlias), 0);
+
+  const sharedAlias = 'shared@lid';
+  const ambiguousMeta = {
+    owner: 'creator@s.whatsapp.net',
+    participants: [
+      { id: 'admin@s.whatsapp.net', admin: 'admin' },
+      { id: 'bot@s.whatsapp.net', admin: 'admin' },
+      { id: 'member-a@lid', lid: sharedAlias },
+      { id: 'member-b@lid', lid: sharedAlias },
+      { id: 'creator@s.whatsapp.net', admin: 'superadmin' },
+    ],
+  };
+  const ambiguousAlliance = context({
+    db,
+    groupMeta: ambiguousMeta,
+    args: ['add', sharedAlias],
+    targetJid: sharedAlias,
+  });
+  await assert.rejects(() => loaded.get('alliance').execute(ambiguousAlliance.ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    return true;
+  });
+  assert.equal(db.isAlly(ambiguousAlliance.ctx.chatJid, 'member-a@lid'), false);
+  assert.equal(db.isAlly(ambiguousAlliance.ctx.chatJid, 'member-b@lid'), false);
+
+  for (const name of ['cleave', 'exile', 'crush', 'condemn']) {
+    const ambiguousContext = context({
+      db,
+      groupMeta: ambiguousMeta,
+      targetJid: sharedAlias,
+      sock,
+    });
+    await assert.rejects(() => loaded.get(name).execute(ambiguousContext.ctx), (error) => {
+      assert.equal(error.code, 'COMMAND_USAGE');
+      return true;
+    });
+  }
+  assert.equal(calls.length, 0);
+  assert.equal(db.isBannedFromGroup('120363000000000000@g.us', 'member-a@lid'), false);
+  assert.equal(db.isBannedFromGroup('120363000000000000@g.us', 'member-b@lid'), false);
+  assert.equal(db.countWarnings('120363000000000000@g.us', 'member-a@lid'), 0);
+  assert.equal(db.countWarnings('120363000000000000@g.us', 'member-b@lid'), 0);
+});
+
+test('condemn requires a current participant and keeps warning database errors operational', async (t) => {
+  const db = new NexusDatabase(':memory:');
+  t.after(() => db.close());
+  db.ensureGroup('120363000000000000@g.us', 'Test Domain');
+  const loaded = await registry();
+  const command = loaded.get('condemn');
+  const isUsage = (error) => error instanceof CommandError && error.code === 'COMMAND_USAGE';
+
+  for (const targetJid of [null, '120363000000000000@g.us', 'absent@s.whatsapp.net']) {
+    const { ctx } = context({
+      db,
+      targetJid,
+      sock: { async sendMessage() { return { key: { id: 'notice' } }; } },
+    });
+    await assert.rejects(() => command.execute(ctx), isUsage);
+  }
+  assert.equal(db.countWarnings(context().ctx.chatJid, 'absent@s.whatsapp.net'), 0);
+
+  const validTarget = context({
+    db,
+    targetJid: 'member@s.whatsapp.net',
+    sock: { async sendMessage() { return { key: { id: 'notice' } }; } },
+  });
+  await command.execute(validTarget.ctx);
+  assert.equal(db.countWarnings(validTarget.ctx.chatJid, 'member@s.whatsapp.net'), 1);
+
+  db.addWarning = () => {
+    throw new Error('injected warning database failure');
+  };
+  await assert.rejects(() => command.execute(validTarget.ctx), (error) => {
+    assert.notEqual(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /injected warning database failure/);
+    return true;
+  });
+});
+
 test('doctrine updates the warning limit within safe bounds', async (t) => {
   const db = new NexusDatabase(':memory:');
   t.after(() => db.close());
@@ -528,7 +982,12 @@ test('doctrine updates the warning limit within safe bounds', async (t) => {
   assert.equal(db.getGroup(ctx.chatJid).max_warnings, 3);
 
   ctx.args = ['0'];
-  await assert.rejects(() => command.execute(ctx), CommandError);
+  await assert.rejects(() => command.execute(ctx), (error) => {
+    assert.ok(error instanceof CommandError);
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.equal(error.message, 'The warning limit must be a whole number from 2 to 10.');
+    return true;
+  });
 });
 
 test('law and farewell persist custom group text and reset to defaults', async (t) => {
@@ -712,7 +1171,86 @@ test('command failures are exposed as typed CommandErrors', async (t) => {
   ctx.args = ['add'];
   ctx.targetJid = 'member@s.whatsapp.net';
   ctx.groupMeta = { participants: [] };
-  await assert.rejects(() => loaded.get('alliance').execute(ctx), CommandError);
+  await assert.rejects(() => loaded.get('alliance').execute(ctx), (error) => {
+    assert.ok(error instanceof CommandError);
+    assert.equal(error.code, 'COMMAND_USAGE');
+    return true;
+  });
+});
+
+test('malformed targets are usage while protected moderation/operator targets remain failures', async (t) => {
+  const db = new NexusDatabase(':memory:');
+  t.after(() => db.close());
+  const loaded = await registry();
+  const isUsage = (error) => error instanceof CommandError && error.code === 'COMMAND_USAGE';
+  const isFailure = (error) => error instanceof CommandError && error.code === 'COMMAND_ERROR';
+
+  const missingModerationTarget = context({ db });
+  await assert.rejects(
+    () => loaded.get('ascend').execute(missingModerationTarget.ctx),
+    isUsage,
+  );
+  const nonUserModerationTarget = context({
+    db,
+    targetJid: '120363000000000000@g.us',
+  });
+  await assert.rejects(
+    () => loaded.get('ascend').execute(nonUserModerationTarget.ctx),
+    isUsage,
+  );
+  const unresolvedModerationTarget = context({
+    db,
+    targetJid: 'absent@s.whatsapp.net',
+    groupMeta: { owner: 'creator@s.whatsapp.net', participants: [] },
+  });
+  await assert.rejects(
+    () => loaded.get('ascend').execute(unresolvedModerationTarget.ctx),
+    isUsage,
+  );
+  const protectedModerationTarget = context({ db, targetJid: 'owner@s.whatsapp.net' });
+  await assert.rejects(
+    () => loaded.get('ascend').execute(protectedModerationTarget.ctx),
+    isFailure,
+  );
+
+  const allianceTarget = context({ db, args: ['add'] });
+  await assert.rejects(() => loaded.get('alliance').execute(allianceTarget.ctx), isUsage);
+  const protectedAllianceTarget = context({
+    db,
+    args: ['add'],
+    targetJid: 'owner@s.whatsapp.net',
+  });
+  await assert.rejects(
+    () => loaded.get('alliance').execute(protectedAllianceTarget.ctx),
+    isFailure,
+  );
+
+  const missingBindTarget = context({ db, args: ['add'] });
+  await assert.rejects(() => loaded.get('bind').execute(missingBindTarget.ctx), isUsage);
+  const invalidUnbindTarget = context({ db, args: ['120363000000000000@g.us'] });
+  await assert.rejects(() => loaded.get('unbind').execute(invalidUnbindTarget.ctx), isUsage);
+
+  const unsupportedQuotedMedia = context({ db, quoted: { message: { conversation: 'plain text' } } });
+  await assert.rejects(() => loaded.get('vv').execute(unsupportedQuotedMedia.ctx), isUsage);
+  await assert.rejects(() => loaded.get('vv2').execute(unsupportedQuotedMedia.ctx), isUsage);
+});
+
+test('mediarune rejects unresolved reset mentions as usage', async (t) => {
+  const db = new NexusDatabase(':memory:');
+  t.after(() => db.close());
+  const loaded = await registry();
+  const { ctx } = context({
+    db,
+    args: ['reset', '@missing'],
+    mentions: [],
+  });
+
+  await assert.rejects(() => loaded.get('mediarune').execute(ctx), (error) => {
+    assert.ok(error instanceof CommandError);
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /current group participant/);
+    return true;
+  });
 });
 
 test('individual silence supports mentions, replies, indefinite mode and every duration unit', async (t) => {

@@ -113,5 +113,13 @@ test('moderation targets reject self, bot, owner and the domain founder', () => 
     true,
   );
   assert.equal(validateModerationTarget({ ...base, targetJid: 'member@s.whatsapp.net' }).ok, true);
-  assert.equal(validateModerationTarget({ ...base, targetJid: null }).ok, false);
+  const missing = validateModerationTarget({ ...base, targetJid: null });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.code, 'COMMAND_USAGE');
+  const groupTarget = validateModerationTarget({
+    ...base,
+    targetJid: '120363000000000000@g.us',
+  });
+  assert.equal(groupTarget.ok, false);
+  assert.equal(groupTarget.code, 'COMMAND_USAGE');
 });

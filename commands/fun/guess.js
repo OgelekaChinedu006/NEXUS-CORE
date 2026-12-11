@@ -1,4 +1,4 @@
-import { CommandError } from '../../lib/helpers.js';
+import { CommandError, commandUsageError } from '../../lib/helpers.js';
 import {
   GUESS_MAX,
   GUESS_MIN,
@@ -27,10 +27,10 @@ export default {
         return;
       }
       const raw = ctx.args[0];
-      if (!/^\d{1,6}$/.test(raw)) throw new CommandError(`Name a whole number from ${GUESS_MIN} to ${GUESS_MAX}.`);
+      if (!/^\d{1,6}$/.test(raw)) throw commandUsageError(`Name a whole number from ${GUESS_MIN} to ${GUESS_MAX}.`);
       const value = Number(raw);
       if (!isInGuessRange(value, session.data)) {
-        throw new CommandError(`Name a whole number from ${session.data.min} to ${session.data.max}.`);
+        throw commandUsageError(`Name a whole number from ${session.data.min} to ${session.data.max}.`);
       }
       const outcome = processGuess(session, value, ctx.senderJid);
       if (outcome) {

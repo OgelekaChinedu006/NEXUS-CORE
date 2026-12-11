@@ -143,12 +143,20 @@ test('deposit and withdraw aliases parse the amount from the first argument', as
 
 test('invalid amounts and unknown actions are rejected without moving funds', async () => {
   const unknown = makeCtx({ args: ['vault'] });
-  await assert.rejects(() => bankCommand.execute(unknown.ctx), CommandError);
+  await assert.rejects(() => bankCommand.execute(unknown.ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /Use !bank/);
+    return true;
+  });
   assert.equal(unknown.account.balance, 200);
 
   for (const args of [['deposit'], ['deposit', '0'], ['deposit', '-5'], ['withdraw', '1.5'], ['deposit', 'abc']]) {
     const { ctx, account } = makeCtx({ args });
-    await assert.rejects(() => bankCommand.execute(ctx), CommandError);
+    await assert.rejects(() => bankCommand.execute(ctx), (error) => {
+      assert.equal(error.code, 'COMMAND_USAGE');
+      assert.equal(error.message, 'Name an amount between 1 and 1,000,000.');
+      return true;
+    });
     assert.equal(account.balance, 200);
     assert.equal(account.bank_balance, 50);
   }
@@ -156,7 +164,12 @@ test('invalid amounts and unknown actions are rejected without moving funds', as
 
 test('overdrafts are rejected and leave both balances unchanged', async () => {
   const deposit = makeCtx({ args: ['deposit', '201'] });
-  await assert.rejects(() => bankCommand.execute(deposit.ctx), /wallet holds only 200/);
+  await assert.rejects(() => bankCommand.execute(deposit.ctx), (error) => {
+    assert.ok(error instanceof CommandError);
+    assert.notEqual(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /wallet holds only 200/);
+    return true;
+  });
   assert.equal(deposit.account.balance, 200);
   assert.equal(deposit.account.bank_balance, 50);
 
@@ -169,5 +182,9 @@ test('overdrafts are rejected and leave both balances unchanged', async () => {
 test('the command fails cleanly without a database', async () => {
   const { ctx } = makeCtx();
   ctx.db = null;
-  await assert.rejects(() => bankCommand.execute(ctx), CommandError);
+  await assert.rejects(() => bankCommand.execute(ctx), (error) => {
+    assert.ok(error instanceof CommandError);
+    assert.notEqual(error.code, 'COMMAND_USAGE');
+    return true;
+  });
 });

@@ -1,5 +1,5 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { CommandError } from '../../lib/helpers.js';
+import { commandUsageError } from '../../lib/helpers.js';
 
 export default {
   name: 'welcome',
@@ -24,7 +24,7 @@ export default {
     let next = ctx.group?.welcome_enabled ? 0 : 1;
     if (['on', 'true', '1', 'enable'].includes(value)) next = 1;
     else if (['off', 'false', '0', 'disable'].includes(value)) next = 0;
-    else throw new CommandError('Use on, off or status.');
+    else throw commandUsageError('Use on, off or status.');
 
     ctx.db.updateGroup(ctx.chatJid, { welcome_enabled: next });
     await ctx.reply(

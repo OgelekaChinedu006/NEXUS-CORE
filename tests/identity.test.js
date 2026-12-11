@@ -4,8 +4,10 @@ import {
   canonicalUserJid,
   identityJids,
   participantAliases,
+  resolveParticipantIdentity,
   sameUser,
 } from '../lib/identity.js';
+import { findParticipant } from '../lib/command-utils.js';
 
 const groupMeta = {
   participants: [
@@ -42,6 +44,7 @@ test('participantAliases tolerates missing, empty and malformed fields', () => {
   assert.deepEqual(participantAliases({ id: '', lid: null, phoneNumber: 12345 }), []);
   assert.deepEqual(participantAliases({ id: 'no-at-sign', jid: '@s.whatsapp.net' }), []);
   assert.deepEqual(participantAliases({ id: 'a@s.whatsapp.net' }), ['a@s.whatsapp.net']);
+  assert.deepEqual(participantAliases('a@s.whatsapp.net'), ['a@s.whatsapp.net']);
 });
 
 test('a bare-digit phoneNumber becomes a phone JID, without guessing anything', () => {
@@ -103,6 +106,24 @@ test('canonicalUserJid returns the normalized input when nothing matches', () =>
     canonicalUserJid(groupMeta, '2340000000000:2@s.whatsapp.net'),
     '2340000000000@s.whatsapp.net',
   );
+});
+
+test('ambiguous participant aliases do not select a canonical identity', () => {
+  const ambiguous = {
+    participants: [
+      { id: 'member-a@lid', lid: 'shared@lid' },
+      { id: 'member-b@lid', lid: 'shared@lid' },
+    ],
+  };
+
+  assert.deepEqual(resolveParticipantIdentity(ambiguous, 'shared@lid'), {
+    participant: null,
+    canonicalJid: null,
+    ambiguous: true,
+  });
+  assert.equal(findParticipant(ambiguous, 'shared@lid'), null);
+  assert.equal(canonicalUserJid(ambiguous, 'shared@lid'), null);
+  assert.equal(sameUser(ambiguous, 'shared@lid', 'member-a@lid'), false);
 });
 
 test('matching is exact: similar trailing digits do not match', () => {

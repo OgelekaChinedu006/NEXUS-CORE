@@ -1,5 +1,5 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { apiFailure, isParticipantAdmin, moderationTarget } from '../../lib/command-utils.js';
+import { apiFailure, isParticipantAdmin, moderationParticipant } from '../../lib/command-utils.js';
 
 export default {
   name: 'ascend',
@@ -9,7 +9,7 @@ export default {
   usage: 'ascend <@user>',
   permissions: ['admin', 'botAdmin'],
   async execute(ctx) {
-    const target = moderationTarget(ctx);
+    const target = moderationParticipant(ctx);
     if (isParticipantAdmin(ctx.groupMeta, target)) {
       await ctx.reply(fullFrame('☠️ ALREADY ELEVATED', ['That soul already holds admin authority.']));
       return;

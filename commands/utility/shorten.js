@@ -1,5 +1,5 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { CommandError } from '../../lib/helpers.js';
+import { CommandError, commandUsageError, isHttpUrl } from '../../lib/helpers.js';
 
 export default {
   name: 'shorten',
@@ -11,8 +11,10 @@ export default {
   cooldownMs: 5000,
   async execute(ctx) {
     const url = ctx.argsText.trim();
-    if (!url) throw new CommandError('Provide the full http(s) URL to compress.');
+    if (!url) throw commandUsageError('Provide the full http(s) URL to compress.');
     if (!ctx.services.utilities) throw new CommandError('The link spirits are not bound to this vessel.');
+    if (!isHttpUrl(url)) throw commandUsageError('Provide a full http(s) URL to shorten.');
+    if (url.length > 2000) throw commandUsageError('That URL is too long.');
     const short = await ctx.services.utilities.shorten(url);
     await ctx.reply(fullFrame('🔗 SHORT GATE', [`🩸 ORIGINAL: ${url.slice(0, 500)}`, `⚡ SHORT: ${short}`]));
   },

@@ -148,6 +148,7 @@ export default {
       : categories;
 
     if (ctx.args[0] && !filter) {
+      ctx.markUsage?.();
       await ctx.reply([
         '☠️ UNKNOWN DOMAIN',
         '',

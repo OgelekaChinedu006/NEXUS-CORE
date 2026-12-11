@@ -5,6 +5,7 @@ import { loadCommands } from '../lib/registry.js';
 import { createLogger } from '../lib/logger.js';
 import { NexusDatabase } from '../lib/database.js';
 import { CommandError } from '../lib/helpers.js';
+import { WeatherService } from '../services/weather.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const GROUP = '120363000000000000@g.us';
@@ -88,7 +89,19 @@ test('chronos formats valid zones and rejects invalid ones', async () => {
   assert.match(replies[0].text, /UNIX:/);
 
   ctx.args = ['Not/AZone'];
-  await assert.rejects(() => loaded.get('chronos').execute(ctx), /not recognized/);
+  await assert.rejects(() => loaded.get('chronos').execute(ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /not recognized/);
+    return true;
+  });
+
+  ctx.args = [];
+  ctx.config.timezone = 'Not/AZone';
+  await assert.rejects(() => loaded.get('chronos').execute(ctx), (error) => {
+    assert.notEqual(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /not recognized/);
+    return true;
+  });
 });
 
 test('climate and coordinates consume the weather provider honestly', async () => {
@@ -156,7 +169,11 @@ test('lingua supports explicit and auto-detected source languages', async () => 
 
   ctx.args = ['nope!', 'hello'];
   ctx.argsText = 'nope! hello';
-  await assert.rejects(() => loaded.get('lingua').execute(ctx), /valid target language/);
+  await assert.rejects(() => loaded.get('lingua').execute(ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /valid target language/);
+    return true;
+  });
 });
 
 test('shorten uses the utility provider and rejects empty input', async () => {
@@ -168,7 +185,54 @@ test('shorten uses the utility provider and rejects empty input', async () => {
   assert.match(replies[0].text, /https:\/\/is\.gd\/\d+/);
 
   ctx.argsText = '';
-  await assert.rejects(() => loaded.get('shorten').execute(ctx), CommandError);
+  await assert.rejects(() => loaded.get('shorten').execute(ctx), {
+    code: 'COMMAND_USAGE',
+  });
+
+  for (const invalidUrl of ['not-a-url', `https://${'a'.repeat(2000)}.com`]) {
+    ctx.argsText = invalidUrl;
+    await assert.rejects(() => loaded.get('shorten').execute(ctx), {
+      code: 'COMMAND_USAGE',
+    });
+  }
+});
+
+test('weather geocoding classifies unmatched places as command usage', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => new Response('{"results":[]}', {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  }));
+  const service = new WeatherService({
+    weather: {
+      geocodeUrl: 'https://weather.example/geocode',
+      timeoutMs: 1000,
+    },
+  });
+
+  await assert.rejects(() => service.geocode('Atlantis'), {
+    code: 'COMMAND_USAGE',
+    message: 'That place is not bound to any coordinates.',
+  });
+});
+
+test('missing utility inputs and malformed equations are classified as usage', async (t) => {
+  const loaded = await registry();
+  const db = new NexusDatabase(':memory:');
+  t.after(() => db.close());
+  const { ctx } = makeContext({ db });
+
+  for (const name of ['equation', 'shorten', 'coordinates', 'climate']) {
+    ctx.args = [];
+    ctx.argsText = '';
+    await assert.rejects(() => loaded.get(name).execute(ctx), {
+      code: 'COMMAND_USAGE',
+    });
+  }
+
+  ctx.argsText = '2 + * 3';
+  await assert.rejects(() => loaded.get('equation').execute(ctx), {
+    code: 'COMMAND_USAGE',
+  });
 });
 
 test('inspect reports real database identity and standing', async (t) => {
@@ -248,11 +312,35 @@ test('transfer moves funds atomically and rejects invalid requests', async (t) =
   assert.match(replies[0].text, /AMOUNT: 100/);
 
   ctx.args = ['500'];
-  await assert.rejects(() => loaded.get('transfer').execute(ctx), /holds only 100/);
+  await assert.rejects(() => loaded.get('transfer').execute(ctx), (error) => {
+    assert.notEqual(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /holds only 100/);
+    return true;
+  });
 
   ctx.targetJid = SENDER;
   ctx.args = ['10'];
-  await assert.rejects(() => loaded.get('transfer').execute(ctx), /yourself/);
+  await assert.rejects(() => loaded.get('transfer').execute(ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /yourself/);
+    return true;
+  });
+
+  ctx.targetJid = null;
+  ctx.args = ['not-a-jid', '10'];
+  await assert.rejects(() => loaded.get('transfer').execute(ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /Mention the receiving soul/);
+    return true;
+  });
+
+  ctx.targetJid = TARGET;
+  ctx.args = ['abc'];
+  await assert.rejects(() => loaded.get('transfer').execute(ctx), (error) => {
+    assert.equal(error.code, 'COMMAND_USAGE');
+    assert.equal(error.message, 'Name an amount between 10 and 1,000,000.');
+    return true;
+  });
 });
 
 test('bank deposits, withdrawals and status keep wallet and bank consistent', async (t) => {
@@ -277,7 +365,11 @@ test('bank deposits, withdrawals and status keep wallet and bank consistent', as
   assert.equal(db.getEconomy(SENDER).bank_balance, 50);
 
   ctx.args = ['deposit', '999'];
-  await assert.rejects(() => loaded.get('bank').execute(ctx), /wallet holds only 150/);
+  await assert.rejects(() => loaded.get('bank').execute(ctx), (error) => {
+    assert.notEqual(error.code, 'COMMAND_USAGE');
+    assert.match(error.message, /wallet holds only 150/);
+    return true;
+  });
   assert.equal(db.getEconomy(SENDER).balance, 150);
   assert.equal(db.getEconomy(SENDER).bank_balance, 50);
 });

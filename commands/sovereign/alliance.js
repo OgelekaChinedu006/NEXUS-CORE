@@ -1,18 +1,39 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { findParticipant } from '../../lib/command-utils.js';
-import { CommandError, normalizeJid, toUserJid } from '../../lib/helpers.js';
+import { findParticipant, validateTargetArguments } from '../../lib/command-utils.js';
+import { canonicalUserJid, identityJids, sameUser } from '../../lib/identity.js';
+import {
+  CommandError,
+  commandUsageError,
+  isUserJid,
+  normalizeJid,
+  toUserJid,
+} from '../../lib/helpers.js';
 
 function resolveAlly(ctx) {
   const target = normalizeJid(ctx.targetJid || toUserJid(ctx.args[1]));
-  if (!target) throw new CommandError('Mention a member, reply to them, or pass their WhatsApp JID.');
-  if (target === normalizeJid(ctx.botJid)) throw new CommandError('The vessel cannot ally with itself.');
-  if (target === normalizeJid(ctx.config.ownerJid)) {
+  if (!isUserJid(target)) {
+    throw commandUsageError('Mention a member, reply to them, or pass their WhatsApp JID.');
+  }
+  const targetIds = new Set(identityJids(ctx.groupMeta, target));
+  const botJid = normalizeJid(ctx.botJid);
+  const ownerJid = normalizeJid(ctx.config.ownerJid);
+  if (target === botJid || targetIds.has(botJid) || sameUser(ctx.groupMeta, target, botJid)) {
+    throw new CommandError('The vessel cannot ally with itself.');
+  }
+  if (target === ownerJid || targetIds.has(ownerJid) || sameUser(ctx.groupMeta, target, ownerJid)) {
     throw new CommandError('The Sovereign needs no alliance.');
   }
-  if (!findParticipant(ctx.groupMeta, target)) {
-    throw new CommandError('That soul is not present in this domain.');
+  const participant = findParticipant(ctx.groupMeta, target);
+  if (!participant) {
+    throw commandUsageError('That soul is not present in this domain.');
   }
-  return target;
+  if (sameUser(ctx.groupMeta, target, ctx.botJid)) {
+    throw new CommandError('The vessel cannot ally with itself.');
+  }
+  if (sameUser(ctx.groupMeta, target, ctx.config.ownerJid)) {
+    throw new CommandError('The Sovereign needs no alliance.');
+  }
+  return canonicalUserJid(ctx.groupMeta, target) || target;
 }
 
 export default {
@@ -27,6 +48,9 @@ export default {
     const action = (ctx.args[0] || 'list').toLowerCase();
 
     if (action === 'list') {
+      if (ctx.args.length > 1) {
+        throw commandUsageError('Use list, add <@user> or remove <@user>.');
+      }
       const allies = ctx.db.listAllies(ctx.chatJid);
       if (!allies.length) {
         await ctx.reply(fullFrame('🤝 ALLIANCES', ['No souls are shielded by alliance.']));
@@ -44,8 +68,9 @@ export default {
     }
 
     if (action !== 'add' && action !== 'remove') {
-      throw new CommandError('Use list, add <@user> or remove <@user>.');
+      throw commandUsageError('Use list, add <@user> or remove <@user>.');
     }
+    validateTargetArguments(ctx, 1, 'Use list, add <@user> or remove <@user>.');
 
     const target = resolveAlly(ctx);
     if (action === 'add') {

@@ -13,6 +13,7 @@ export default {
   async execute(ctx) {
     const query = (ctx.args[0] || '').toLowerCase();
     if (!query) {
+      ctx.markUsage?.();
       await ctx.reply(
         fullFrame('☠️ BEG FOR KNOWLEDGE', [
           `Speak a curse name: ${ctx.prefix}beg <command>`,
@@ -24,6 +25,7 @@ export default {
 
     const command = ctx.registry.get(query);
     if (!command) {
+      ctx.markUsage?.();
       await ctx.reply(
         fullFrame('☠️ NO SUCH CURSE', [
           `"${query}" is not bound to this vessel.`,

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { proto } from '@whiskeysockets/baileys';
 import { loadCommands } from '../lib/registry.js';
@@ -19,6 +19,7 @@ import {
 } from '../lib/sound-sticker-protobuf.js';
 import {
   clipDuration,
+  cleanupOrphanedSoundStickerDirs,
   findQuotedVideo,
   inspectAnimatedWebp,
   probeVideo,
@@ -322,10 +323,44 @@ test('processing rejects a video without audio and cleans its temporary director
       commandMessage: commandMessage(),
       rememberSent() {},
     }),
-    /no audio track/,
+    (error) => {
+      assert.equal(error instanceof CommandError, true);
+      assert.equal(error.code, 'COMMAND_USAGE');
+      assert.match(error.message, /no audio track/);
+      return true;
+    },
   );
   assert.deepEqual(await readdir(tempRoot), []);
   await service.dispose();
+});
+
+test('orphaned sound-sticker directories are cleaned while active and permanent files are preserved', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'nexus-temp-maintenance-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const orphan = path.join(root, 'nexus-sound-sticker-orphan');
+  const active = path.join(root, 'nexus-sound-sticker-active');
+  const recent = path.join(root, 'nexus-sound-sticker-recent');
+  const permanent = path.join(root, 'nexus-sound-sticker-config.json');
+  await mkdir(orphan);
+  await mkdir(active);
+  await mkdir(recent);
+  await writeFile(permanent, 'do not remove');
+
+  const old = new Date(Date.now() - 3 * 60 * 60 * 1000);
+  await utimes(orphan, old, old);
+
+  const result = await cleanupOrphanedSoundStickerDirs({
+    rootDir: root,
+    activeDirs: new Set([active]),
+    maxAgeMs: 2 * 60 * 60 * 1000,
+    now: Date.now(),
+  });
+  assert.equal(result.removed, 1);
+  assert.equal(result.failed, 0);
+  assert.equal((await readdir(root)).includes('nexus-sound-sticker-orphan'), false);
+  assert.equal((await readdir(root)).includes('nexus-sound-sticker-active'), true);
+  assert.equal((await readdir(root)).includes('nexus-sound-sticker-recent'), true);
+  assert.equal((await readdir(root)).includes('nexus-sound-sticker-config.json'), true);
 });
 
 test('a processing failure does not leave temporary files or send a message', async (t) => {
@@ -344,7 +379,12 @@ test('a processing failure does not leave temporary files or send a message', as
       commandMessage: commandMessage(),
       rememberSent() {},
     }),
-    /FFmpeg is unavailable/,
+    (error) => {
+      assert.equal(error instanceof CommandError, true);
+      assert.equal(error.code, 'COMMAND_ERROR');
+      assert.match(error.message, /FFmpeg is unavailable/);
+      return true;
+    },
   );
   assert.equal(relays, 0);
   assert.deepEqual(await readdir(tempRoot), []);
@@ -440,7 +480,12 @@ test('invalid quoted media is rejected before creating a job', async () => {
       commandMessage: commandMessage(),
       rememberSent() {},
     }),
-    /Reply to a video/,
+    (error) => {
+      assert.equal(error instanceof CommandError, true);
+      assert.equal(error.code, 'COMMAND_USAGE');
+      assert.match(error.message, /Reply to a video/);
+      return true;
+    },
   );
   await service.dispose();
 });

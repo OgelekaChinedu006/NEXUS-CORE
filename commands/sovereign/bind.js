@@ -1,4 +1,5 @@
-import { CommandError } from '../../lib/helpers.js';
+import { commandUsageError } from '../../lib/helpers.js';
+import { validateTargetArguments } from '../../lib/command-utils.js';
 import { bindUser, listBoundUsers, resolveOperatorTarget, unbindUser } from './_operators.js';
 
 const LEGACY_NAMES = new Set(['sudo', 'edictor', 'operators']);
@@ -18,32 +19,51 @@ export default {
     if (LEGACY_NAMES.has(invoked)) {
       const action = first || 'list';
       if (action === 'list') {
+        if (ctx.args.length > 1) {
+          throw commandUsageError(
+            `Use ${ctx.prefix}bind @user, ${ctx.prefix}bind list, or ${ctx.prefix}unbind @user.`,
+          );
+        }
         await listBoundUsers(ctx);
         return;
       }
       if (action === 'add') {
+        validateTargetArguments(
+          ctx,
+          1,
+          `Use ${ctx.prefix}bind @user, ${ctx.prefix}bind list, or ${ctx.prefix}unbind @user.`,
+        );
         await bindUser(ctx, resolveOperatorTarget(ctx, 1));
         return;
       }
       if (action === 'remove') {
+        validateTargetArguments(
+          ctx,
+          1,
+          `Use ${ctx.prefix}bind @user, ${ctx.prefix}bind list, or ${ctx.prefix}unbind @user.`,
+        );
         await unbindUser(ctx, resolveOperatorTarget(ctx, 1));
         return;
       }
-      throw new CommandError(
+      throw commandUsageError(
         `Use ${ctx.prefix}bind @user, ${ctx.prefix}bind list, or ${ctx.prefix}unbind @user.`,
       );
     }
 
     if (first === 'list') {
+      if (ctx.args.length > 1) {
+        throw commandUsageError(`Use ${ctx.prefix}bind @user or ${ctx.prefix}bind list.`);
+      }
       await listBoundUsers(ctx);
       return;
     }
 
     if (!first && !ctx.targetJid) {
-      throw new CommandError(`Use ${ctx.prefix}bind @user or ${ctx.prefix}bind list.`);
+      throw commandUsageError(`Use ${ctx.prefix}bind @user or ${ctx.prefix}bind list.`);
     }
 
     const argIndex = first === 'add' ? 1 : 0;
+    validateTargetArguments(ctx, argIndex, `Use ${ctx.prefix}bind @user or ${ctx.prefix}bind list.`);
     await bindUser(ctx, resolveOperatorTarget(ctx, argIndex));
   },
 };

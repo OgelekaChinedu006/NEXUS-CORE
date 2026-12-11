@@ -1,10 +1,18 @@
-import { CommandError, normalizeJid, toUserJid } from '../../lib/helpers.js';
+import {
+  CommandError,
+  commandUsageError,
+  isUserJid,
+  normalizeJid,
+  toUserJid,
+} from '../../lib/helpers.js';
 import { fullFrame } from '../../lib/formatter.js';
 
 export function resolveOperatorTarget(ctx, argIndex = 0) {
   const candidate = ctx.targetJid || toUserJid(ctx.args[argIndex]);
   const target = normalizeJid(candidate);
-  if (!target) throw new CommandError('Mention a soul, reply to them, or pass their WhatsApp JID.');
+  if (!isUserJid(target)) {
+    throw commandUsageError('Mention a soul, reply to them, or pass their WhatsApp JID.');
+  }
   return target;
 }
 

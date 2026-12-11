@@ -43,6 +43,7 @@ export default {
 
     const next = normalizeAccessMode(requested);
     if (!next) {
+      ctx.markUsage?.();
       await ctx.reply(
         fullFrame('☥ MODE', [
           `"${requested}" is not a known mode.`,

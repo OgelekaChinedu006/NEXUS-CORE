@@ -85,6 +85,7 @@ export default {
   async execute(ctx) {
     const argsText = String(ctx.argsText ?? '').trim();
     if (!argsText) {
+      ctx.markUsage?.();
       await sendImageCaption(ctx, {
         image: IDENTITY_ASSETS.isis,
         caption: helpCaption(ctx.prefix),
@@ -102,6 +103,7 @@ export default {
         }
 
         const query = rest.join(' ').trim();
+        if (!query) ctx.markUsage?.();
         const result = await service.search({ query });
         const photo = result?.photos?.[0];
         if (!photo?.imageUrl) {

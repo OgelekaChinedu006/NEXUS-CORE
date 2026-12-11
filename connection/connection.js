@@ -18,6 +18,7 @@ const PERMANENT_CLOSE_CODES = new Set([
   DisconnectReason.forbidden,
   DisconnectReason.connectionReplaced,
 ]);
+const OWNER_NOTIFY_SHUTDOWN_TIMEOUT_MS = 5000;
 
 const CONNECTION_STATES = new Set([
   'idle',
@@ -346,14 +347,21 @@ export function createSentMessageCache({
 }
 
 export class ConnectionManager extends EventEmitter {
-  constructor({ config, logger, getCommandCount } = {}) {
+  constructor({
+    config,
+    logger,
+    getCommandCount,
+    ownerNotifyTimeoutMs = OWNER_NOTIFY_SHUTDOWN_TIMEOUT_MS,
+  } = {}) {
     super();
     this.config = config;
     this.logger = logger;
+    this.ownerNotifyTimeoutMs = Math.max(1, Number(ownerNotifyTimeoutMs) || OWNER_NOTIFY_SHUTDOWN_TIMEOUT_MS);
     this.getCommandCount = typeof getCommandCount === 'function' ? getCommandCount : null;
     this.socket = null;
     this.socketVersion = null;
     this.pendingCredentialWrites = new Set();
+    this.credentialWriteTail = Promise.resolve();
     this.sentMessages = createSentMessageCache({
       maxEntries: config?.soundSticker?.resendCacheSize ?? 200,
       ttlMs: config?.soundSticker?.resendCacheTtlMs ?? 60 * 60 * 1000,
@@ -365,6 +373,7 @@ export class ConnectionManager extends EventEmitter {
     this.state = 'idle';
     this.started = false;
     this.stopping = false;
+    this.credentialWriteAdmissionClosed = false;
     this.starting = false;
     this.reconnectTimer = null;
     this.pairingTimer = null;
@@ -694,21 +703,41 @@ export class ConnectionManager extends EventEmitter {
 
   async _awaitOwnerNotify() {
     if (!this._ownerNotifyPromise) return;
+    let timer;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(false), this.ownerNotifyTimeoutMs);
+    });
     try {
-      await this._ownerNotifyPromise;
-    } catch {
-      // Notification failures are already logged.
+      const completed = await Promise.race([
+        this._ownerNotifyPromise.then(() => true, () => true),
+        timeout,
+      ]);
+      if (!completed) {
+        this.logger.warn(
+          `Owner connection notification did not settle within ${this.ownerNotifyTimeoutMs}ms; continuing shutdown.`,
+        );
+      }
+    } finally {
+      clearTimeout(timer);
     }
   }
 
   _trackCredentialWrite(saveCreds) {
-    const write = Promise.resolve()
+    if (this.credentialWriteAdmissionClosed) {
+      return Promise.resolve();
+    }
+    const write = this.credentialWriteTail
       .then(() => saveCreds())
       .catch((error) => {
-        this.logger.error(`Authentication credential save failed: ${error.message}`);
+        try {
+          this.logger.error(`Authentication credential save failed: ${error.message}`);
+        } catch {
+          // A logging failure must not break serialized credential persistence.
+        }
       });
+    this.credentialWriteTail = write;
     this.pendingCredentialWrites.add(write);
-    void write.finally(() => this.pendingCredentialWrites.delete(write));
+    void write.then(() => this.pendingCredentialWrites.delete(write));
     return write;
   }
 
@@ -718,11 +747,12 @@ export class ConnectionManager extends EventEmitter {
     }
   }
 
-  async stop() {
+  stop() {
     if (this.stopPromise) return this.stopPromise;
     this.stopPromise = (async () => {
       this.lifecycleGeneration += 1;
       this.stopping = true;
+      this.credentialWriteAdmissionClosed = true;
       this.started = false;
       this._clearTimers();
       this.sentMessages.clear();
@@ -735,11 +765,7 @@ export class ConnectionManager extends EventEmitter {
       this._setState('closed');
       this.logger.info('Connection stopped.');
     })();
-    try {
-      await this.stopPromise;
-    } finally {
-      this.stopPromise = null;
-    }
+    return this.stopPromise;
   }
 
   async restart() {
@@ -748,6 +774,7 @@ export class ConnectionManager extends EventEmitter {
       if (this.stopPromise) await this.stopPromise;
       const lifecycleGeneration = ++this.lifecycleGeneration;
       this.stopping = true;
+      this.credentialWriteAdmissionClosed = true;
       this._clearTimers();
       await this._awaitOwnerNotify();
       const socket = this.socket;
@@ -755,6 +782,7 @@ export class ConnectionManager extends EventEmitter {
       this._endSocket(socket);
       await this._awaitCredentialWrites();
       if (lifecycleGeneration !== this.lifecycleGeneration) return;
+      this.credentialWriteAdmissionClosed = false;
       this.stopping = false;
       this.started = false;
       this.starting = false;

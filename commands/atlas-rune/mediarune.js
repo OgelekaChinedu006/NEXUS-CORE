@@ -1,5 +1,5 @@
 import { fullFrame } from '../../lib/formatter.js';
-import { CommandError, normalizeJid } from '../../lib/helpers.js';
+import { CommandError, commandUsageError, normalizeJid } from '../../lib/helpers.js';
 import { canonicalUserJid, participantAliases } from '../../lib/identity.js';
 import { MEDIA_RUNE_CATEGORIES, resolveRuneSetting } from '../../lib/runes.js';
 
@@ -86,14 +86,14 @@ export default {
     const action = actionRaw || '';
 
     if (target === 'help') {
-      if (action || extra.length) throw new CommandError(usage(ctx));
+      if (action || extra.length) throw commandUsageError(usage(ctx));
       await ctx.reply(fullFrame('🧿 ATLAS MEDIA RUNE', helpLines(ctx)));
       return;
     }
 
     if (target === 'reset') {
       if (!action?.startsWith('@') || extra.length) {
-        throw new CommandError(`Use ${ctx.prefix}mediarune reset @user.`);
+        throw commandUsageError(`Use ${ctx.prefix}mediarune reset @user.`);
       }
 
       const mentionedJids = [...new Set(
@@ -107,18 +107,18 @@ export default {
         const matches = participants.filter((participant) =>
           participantAliases(participant).includes(mentionedJid));
         if (matches.length !== 1) {
-          throw new CommandError('Mention exactly one current group participant to reset.');
+          throw commandUsageError('Mention exactly one current group participant to reset.');
         }
         const participant = matches[0];
         const canonicalJid = canonicalUserJid(ctx.groupMeta, mentionedJid);
         const existing = targets.get(canonicalJid);
         if (existing && existing !== participant) {
-          throw new CommandError('Mention exactly one current group participant to reset.');
+          throw commandUsageError('Mention exactly one current group participant to reset.');
         }
         targets.set(canonicalJid, participant);
       }
       if (targets.size !== 1) {
-        throw new CommandError('Mention exactly one current group participant to reset.');
+        throw commandUsageError('Mention exactly one current group participant to reset.');
       }
 
       const [[targetJid, participant]] = targets;
@@ -144,7 +144,7 @@ export default {
     }
 
     if (target === 'status') {
-      if (action || extra.length) throw new CommandError(usage(ctx));
+      if (action || extra.length) throw commandUsageError(usage(ctx));
       const lines = targetRaw
         ? statusLines(ctx)
         : [...statusLines(ctx), '', ...subcommandLines(ctx)];
@@ -154,7 +154,7 @@ export default {
 
     if (target === 'all') {
       if (!['on', 'off'].includes(action) || extra.length) {
-        throw new CommandError(`Use ${ctx.prefix}mediarune all on|off.`);
+        throw commandUsageError(`Use ${ctx.prefix}mediarune all on|off.`);
       }
       const enabled = action === 'on';
       ctx.db.runes.transaction(() => {
@@ -169,17 +169,17 @@ export default {
     }
 
     if (!CATEGORY_SET.has(target)) {
-      throw new CommandError(`Unknown media category "${target}". ${usage(ctx)}`);
+      throw commandUsageError(`Unknown media category "${target}". ${usage(ctx)}`);
     }
     if (!action || extra.length) {
-      throw new CommandError(`Supported actions for ${target}: ${ACTIONS}. Use ${ctx.prefix}mediarune help.`);
+      throw commandUsageError(`Supported actions for ${target}: ${ACTIONS}. Use ${ctx.prefix}mediarune help.`);
     }
 
     const patch = {};
     if (action === 'on') patch.enabled = true;
     else if (action === 'off') patch.enabled = false;
     else if (MODE_SET.has(action)) patch.mode = action;
-    else throw new CommandError(`Invalid action "${action}". Supported actions: ${ACTIONS}.`);
+    else throw commandUsageError(`Invalid action "${action}". Supported actions: ${ACTIONS}.`);
 
     ctx.db.runes.setSetting(ctx.chatJid, target, patch);
     logConfiguration(ctx, { [target]: patch });

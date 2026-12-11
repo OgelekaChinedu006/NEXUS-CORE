@@ -10,7 +10,9 @@ import {
   sanitizeField,
   truncate,
   withTimeout,
+  isUserJid,
 } from '../lib/helpers.js';
+import { MALICE_SETTING_KEY } from '../lib/database.js';
 import { isGroupAdmin, isBotAdmin, checkPermissions, describePermissions } from '../lib/permissions.js';
 import { allowsAccess, getAccessMode } from '../lib/access-mode.js';
 import { createGameManager } from '../lib/games/manager.js';
@@ -175,6 +177,37 @@ export function resolveSenderJid(msg, { isGroup = false } = {}) {
 
 const RECENT_MESSAGE_MAX_AGE_MS = 5 * 60 * 1000;
 
+const RUNTIME_CACHE_LIMITS = Object.freeze({
+  metadata: 1000,
+  rate: 2000,
+  cooldown: 2000,
+  notice: 2000,
+  crushRemovals: 5000,
+});
+
+const MAINTENANCE_INTERVALS = Object.freeze({
+  walCheckpointMs: 60 * 60 * 1000,
+  diagnosticsMs: 6 * 60 * 60 * 1000,
+  integrityCheckMs: 24 * 60 * 60 * 1000,
+  tempCleanupMs: 30 * 60 * 1000,
+  runtimeDiagnosticsMs: 15 * 60 * 1000,
+  databaseCleanupMs: 60 * 1000,
+});
+const WAL_WARNING_BYTES = 64 * 1024 * 1024;
+const MALICE_REACTIONS = Object.freeze({
+  success: '✅',
+  usage: '⚠️',
+  failure: '❌',
+});
+
+function limitMap(map, maxEntries) {
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 export function isRecentMessage(msg, { now = Date.now(), maxAgeMs = RECENT_MESSAGE_MAX_AGE_MS } = {}) {
   const raw = msg?.messageTimestamp;
   if (raw == null) return true;
@@ -244,6 +277,7 @@ class MessageHandler {
     this.connection = connection;
     this.services = services;
     this.socket = null;
+    this.commandFeedback = new WeakMap();
     this.games = games || createGameManager({ getSocket: () => this.socket, logger });
     this.horus = createHorusMonitor({ db, config, logger });
     this.boundUpsert = null;
@@ -259,9 +293,37 @@ class MessageHandler {
     this.statusCache = createStatusCache();
     this.joinTracker = createJoinTracker();
     this.prefixFlood = createPrefixFloodTracker();
-    this.crushRemovals = new Set();
+    this.crushRemovals = new Map();
+    this.pruning = false;
+    this.shuttingDown = false;
+    this.shutdownPromise = null;
+    this.maintenanceRunning = false;
+    this.maintenancePromise = null;
+    this.maintenanceTempCleanupRunning = false;
+    this.maintenanceTempCleanupPromise = null;
+    this.runtimeDiagnosticsWarningActive = false;
+    this.maintenanceLastCheckpoint = Date.now();
+    this.maintenanceLastDiagnostics = Date.now();
+    this.maintenanceLastIntegrity = Date.now();
+    this.maintenanceLastTempCleanup = Date.now();
+    this.maintenanceLastRuntimeDiagnostics = Date.now();
+    this.maintenanceLastCleanup = Date.now();
+    this.walWarningActive = false;
+    this.integrityWarningActive = false;
     this.pruneTimer = setInterval(() => this.pruneCaches(), 60000);
     this.pruneTimer.unref?.();
+    if (this.db?.integrityCheck && !this.db.integrityCheck.ok) {
+      this.integrityWarningActive = true;
+      try {
+        const check = this.db.integrityCheck;
+        const detail = check.status === 'unavailable'
+          ? `SQLite quick_check could not complete during startup: ${check.error?.message || check.messages?.join('; ') || 'unknown error'}`
+          : `SQLite quick_check reported integrity problems: ${check.messages?.join('; ') || 'no details returned'}`;
+        this.logger?.error?.(detail);
+      } catch {
+        // Startup logging must not prevent connection startup.
+      }
+    }
   }
 
   attach(socket) {
@@ -278,9 +340,16 @@ class MessageHandler {
       });
     };
     this.boundUpdates = (updates) => {
-      this.horus.handleUpdates(socket, updates).catch((error) => {
-        this.logger.error(`Horus update failure: ${error.message}`);
-      });
+      Promise.resolve(this.horus.handleUpdates(socket, updates))
+        .then((result) => {
+          if (result === false) {
+            // Horus already logged rejected admissions; the source event is not retained for retry.
+            return;
+          }
+        })
+        .catch((error) => {
+          this.logger.error(`Horus update failure: ${error.message}`);
+        });
     };
     this.boundCall = (event) => {
       this.handleCall(socket, event).catch((error) => {
@@ -330,60 +399,338 @@ class MessageHandler {
   }
 
   shutdown() {
-    this.games.shutdown();
-    this.detach();
-    this.sweepConfirmations.clear();
-    clearInterval(this.pruneTimer);
+    if (this.shutdownPromise) return this.shutdownPromise;
+    this.shuttingDown = true;
+    this.shutdownPromise = (async () => {
+      const gamesIdle = this.games.shutdown();
+      this.detach();
+      this.sweepConfirmations.clear();
+      if (this.pruneTimer) {
+        clearInterval(this.pruneTimer);
+        this.pruneTimer = null;
+      }
+      try {
+        const stopped = await this.db?.stopMaintenance?.();
+        if (stopped?.terminationError) {
+          try {
+            this.logger?.warn?.(
+              `Maintenance worker termination rejected but exit was confirmed: ${stopped.terminationError.message}`,
+            );
+          } catch {
+            // Shutdown must continue even if maintenance logging fails.
+          }
+        }
+        if (this.maintenancePromise) await this.maintenancePromise;
+      } catch (error) {
+        try {
+          this.logger?.warn?.(`SQLite maintenance shutdown failed: ${error.message}`);
+        } catch {
+          // Shutdown must continue even if maintenance logging fails.
+        }
+      }
+      try {
+        if (gamesIdle && typeof gamesIdle.then === 'function') await gamesIdle;
+      } catch (error) {
+        this.logger?.warn?.(`Game shutdown wait failed: ${error.message}`);
+      }
+      let horusIdle = true;
+      try {
+        horusIdle = this.horus.shutdown
+          ? await this.horus.shutdown(5000)
+          : await this.horus.waitForIdle?.(5000);
+      } catch (error) {
+        this.logger?.warn?.(`Horus shutdown wait failed: ${error.message}`);
+      }
+      if (!horusIdle) {
+        this.logger?.warn?.('Horus shutdown wait timed out; continuing shutdown.');
+      }
+      if (this.maintenanceTempCleanupRunning && this.maintenanceTempCleanupPromise) {
+        let timer;
+        const timeout = new Promise((resolve) => {
+          timer = setTimeout(() => resolve(false), 5000);
+          timer?.unref?.();
+        });
+        await Promise.race([
+          this.maintenanceTempCleanupPromise.then(() => true),
+          timeout,
+        ]);
+        clearTimeout(timer);
+      }
+      this.horus.cache?.clear?.();
+      this.horus.vanishSeen?.clear?.();
+      this.horus.eraseSeen?.clear?.();
+      this.statusCache.clear?.();
+    })();
+    return this.shutdownPromise;
   }
 
   pruneCaches() {
+    if (this.pruning || this.shuttingDown) return;
+    this.pruning = true;
     const now = Date.now();
-    for (const [key, entry] of this.metadataCache) {
-      if (entry.expiresAt < now) this.metadataCache.delete(key);
-    }
-    for (const [key, expiresAt] of this.cooldowns) {
-      if (expiresAt < now) this.cooldowns.delete(key);
-    }
-    for (const [key, expiresAt] of this.noticeBuckets) {
-      if (expiresAt < now) this.noticeBuckets.delete(key);
-    }
-    for (const [key, timestamps] of this.rateBuckets) {
-      const fresh = timestamps.filter((stamp) => now - stamp < this.config.rateLimit.windowMs);
-      if (fresh.length) this.rateBuckets.set(key, fresh);
-      else this.rateBuckets.delete(key);
-    }
+    const run = (label, cleanup) => {
+      try {
+        cleanup();
+      } catch (error) {
+        try {
+          this.logger.debug(`${label} failed: ${error.message}`);
+        } catch {
+          // A logger failure must not stop unrelated cleanup jobs.
+        }
+      }
+    };
     try {
-      this.db.pruneProcessedMessages(86400);
-    } catch (error) {
-      this.logger.debug(`Message dedupe prune failed: ${error.message}`);
+      run('Metadata cache prune', () => {
+        for (const [key, entry] of this.metadataCache) {
+          if (entry.expiresAt <= now) this.metadataCache.delete(key);
+        }
+        limitMap(this.metadataCache, RUNTIME_CACHE_LIMITS.metadata);
+      });
+      run('Cooldown prune', () => {
+        for (const [key, expiresAt] of this.cooldowns) {
+          if (expiresAt <= now) this.cooldowns.delete(key);
+        }
+        limitMap(this.cooldowns, RUNTIME_CACHE_LIMITS.cooldown);
+      });
+      run('Notice bucket prune', () => {
+        for (const [key, expiresAt] of this.noticeBuckets) {
+          if (expiresAt <= now) this.noticeBuckets.delete(key);
+        }
+        limitMap(this.noticeBuckets, RUNTIME_CACHE_LIMITS.notice);
+      });
+      run('Rate-limit prune', () => {
+        for (const [key, timestamps] of this.rateBuckets) {
+          const fresh = timestamps.filter((stamp) => now - stamp < this.config.rateLimit.windowMs);
+          if (fresh.length) this.rateBuckets.set(key, fresh);
+          else this.rateBuckets.delete(key);
+        }
+        limitMap(this.rateBuckets, RUNTIME_CACHE_LIMITS.rate);
+      });
+      run('Sweep confirmation prune', () => {
+        for (const [token, confirmation] of this.sweepConfirmations) {
+          if (confirmation.expiresAt <= now) this.sweepConfirmations.delete(token);
+        }
+      });
+      run('Crush-removal guard prune', () => {
+        for (const [key, expiresAt] of this.crushRemovals) {
+          if (expiresAt <= now) this.crushRemovals.delete(key);
+        }
+        limitMap(this.crushRemovals, RUNTIME_CACHE_LIMITS.crushRemovals);
+      });
+      run('Horus cache prune', () => this.horus.prune(now));
+      run('Status cache prune', () => this.statusCache.prune(now));
+      run('Join tracker prune', () => this.joinTracker.prune(now));
+      run('Prefix flood prune', () => this.prefixFlood.prune(now));
+      run('Spam tracker prune', () => this.spamTracker.prune(now));
+      void this.runMaintenance(now);
+    } finally {
+      this.pruning = false;
     }
-    try {
-      this.horus.prune(now);
-    } catch (error) {
-      this.logger.debug(`Horus cache prune failed: ${error.message}`);
+  }
+
+  runMaintenance(now = Date.now()) {
+    if (this.shuttingDown || this.maintenanceRunning || !this.db?.db?.open) {
+      return Promise.resolve(false);
     }
-    try {
-      this.statusCache.prune(now);
-    } catch (error) {
-      this.logger.debug(`Status cache prune failed: ${error.message}`);
-    }
-    try {
-      this.joinTracker.prune(now);
-      this.prefixFlood.prune(now);
-      this.spamTracker.prune(now);
-    } catch (error) {
-      this.logger.debug(`Rune tracker prune failed: ${error.message}`);
-    }
-    try {
-      this.db.runes?.pruneEvents?.(86400);
-    } catch (error) {
-      this.logger.debug(`Rune event prune failed: ${error.message}`);
-    }
-    try {
-      this.db.profanity?.pruneEvents?.(86400);
-    } catch (error) {
-      this.logger.debug(`Profanity event prune failed: ${error.message}`);
-    }
+    this.maintenanceRunning = true;
+    const safeLog = (level, message) => {
+      try {
+        this.logger?.[level]?.(message);
+      } catch {
+        // Maintenance logging must never affect message handling.
+      }
+    };
+    const task = (field, taskName, interval) => {
+      if (!this[field] || now - this[field] >= interval) {
+        this[field] = now;
+        return taskName;
+      }
+      return null;
+    };
+
+    this.maintenancePromise = (async () => {
+      const tasks = {};
+      const quickCheck = task(
+        'maintenanceLastIntegrity',
+        'quickCheck',
+        MAINTENANCE_INTERVALS.integrityCheckMs,
+      );
+      const checkpoint = task(
+        'maintenanceLastCheckpoint',
+        'checkpoint',
+        MAINTENANCE_INTERVALS.walCheckpointMs,
+      );
+      const diagnostics = task(
+        'maintenanceLastDiagnostics',
+        'diagnostics',
+        MAINTENANCE_INTERVALS.diagnosticsMs,
+      );
+      const cleanup = task(
+        'maintenanceLastCleanup',
+        'cleanup',
+        MAINTENANCE_INTERVALS.databaseCleanupMs,
+      );
+      if (quickCheck) tasks[quickCheck] = true;
+      if (checkpoint) tasks[checkpoint] = true;
+      if (diagnostics) tasks[diagnostics] = true;
+      if (cleanup) {
+        tasks[cleanup] = true;
+        tasks.cleanupNowSeconds = Math.floor(now / 1000);
+      }
+
+      const runLocal = (label, operation, markAttempt) => {
+        try {
+          markAttempt();
+          operation();
+        } catch (error) {
+          safeLog('warn', `${label} failed: ${error.message}`);
+        }
+      };
+
+      if (!this.maintenanceLastTempCleanup
+        || now - this.maintenanceLastTempCleanup >= MAINTENANCE_INTERVALS.tempCleanupMs) {
+        runLocal('Orphaned sound-sticker cleanup', () => {
+          if (this.maintenanceTempCleanupRunning) return;
+          this.maintenanceTempCleanupRunning = true;
+          this.maintenanceTempCleanupPromise = Promise.resolve(
+            this.services?.soundSticker?.cleanupOrphanedWorkDirs?.(),
+          ).catch((error) => {
+            safeLog('warn', `Orphaned sound-sticker cleanup failed: ${error.message}`);
+          }).finally(() => {
+            this.maintenanceTempCleanupRunning = false;
+          });
+        }, () => { this.maintenanceLastTempCleanup = now; });
+      }
+      if (!this.maintenanceLastRuntimeDiagnostics
+        || now - this.maintenanceLastRuntimeDiagnostics >= MAINTENANCE_INTERVALS.runtimeDiagnosticsMs) {
+        runLocal('Runtime diagnostics', () => {
+          const memory = process.memoryUsage();
+          const collections = {
+            metadata: this.metadataCache.size,
+            rate: this.rateBuckets.size,
+            cooldowns: this.cooldowns.size,
+            sweepConfirmations: this.sweepConfirmations.size,
+            crushRemovals: this.crushRemovals.size,
+            horusPending: this.horus.pending.size,
+            horusQueued: this.horus.pendingQueue?.length || 0,
+            horusCapacityRejected: this.horus.capacityRejectedCount || 0,
+            status: this.statusCache.size,
+            games: this.games.sessions.size,
+            soundStickerJobs: this.services?.soundSticker?.activeJobs?.size || 0,
+          };
+          safeLog('debug',
+            `Runtime: rss=${memory.rss} heapUsed=${memory.heapUsed} external=${memory.external} `
+            + `arrayBuffers=${memory.arrayBuffers} `
+            + `collections=${JSON.stringify(collections)}`);
+          const overThreshold = memory.rss >= 1024 * 1024 * 1024 || memory.heapUsed >= 512 * 1024 * 1024;
+          if (overThreshold && !this.runtimeDiagnosticsWarningActive) {
+            safeLog('warn', 'NEXUS CORE is using elevated process memory; inspect active jobs and collection sizes.');
+            this.runtimeDiagnosticsWarningActive = true;
+          } else if (!overThreshold) {
+            this.runtimeDiagnosticsWarningActive = false;
+          }
+        }, () => { this.maintenanceLastRuntimeDiagnostics = now; });
+      }
+
+      if (Object.keys(tasks).length === 0) return true;
+      let outcome;
+      try {
+        outcome = await this.db.runMaintenanceAsync(tasks);
+      } catch (error) {
+        outcome = { ok: false, error: { message: error.message } };
+      }
+      if (this.shuttingDown) return false;
+      if (outcome?.skipped) return true;
+      if (!outcome?.ok) {
+        const reason = outcome?.error?.message || 'maintenance worker returned no result';
+        for (const [name, label] of [
+          ['quickCheck', 'SQLite quick_check'],
+          ['checkpoint', 'SQLite passive WAL checkpoint'],
+          ['diagnostics', 'SQLite storage diagnostics'],
+          ['cleanup', 'SQLite database cleanup'],
+        ]) {
+          if (tasks[name]) safeLog('warn', `${label} failed: ${reason}`);
+        }
+        return false;
+      }
+
+      const results = outcome.results || {};
+      if (tasks.quickCheck) {
+        const result = results.quickCheck;
+        if (!result?.ok) {
+          if (!this.integrityWarningActive) {
+            const detail = result?.status === 'failed'
+              ? `reported integrity problems: ${result.messages?.join('; ') || 'no details returned'}`
+              : `could not complete: ${result?.error?.message || 'no result returned'}`;
+            safeLog('error', `SQLite quick_check ${detail}`);
+            this.integrityWarningActive = true;
+          }
+        } else {
+          this.integrityWarningActive = false;
+        }
+      }
+      if (tasks.checkpoint) {
+        const result = results.checkpoint;
+        if (!result?.ok) {
+          safeLog('warn', `SQLite passive WAL checkpoint failed: ${result?.error?.message || 'no result returned'}`);
+        } else {
+          if (result.busy) {
+            safeLog('debug', 'SQLite passive WAL checkpoint remained busy; no retry was forced.');
+          }
+          safeLog(
+            'debug',
+            `SQLite PASSIVE checkpoint: duration=${result.durationMs?.toFixed(1) ?? 'unknown'}ms `
+            + `log=${result.log} checkpointed=${result.checkpointed}.`,
+          );
+        }
+      }
+      if (tasks.diagnostics) {
+        const result = results.diagnostics;
+        if (!result?.ok) {
+          safeLog('warn', `SQLite storage diagnostics failed: ${result?.error?.message || 'no result returned'}`);
+        } else {
+          safeLog(
+            'debug',
+            `SQLite storage: db=${result.databaseBytes}B wal=${result.walBytes}B `
+            + `shm=${result.shmBytes}B pages=${result.pageCount} free=${result.freelistCount} `
+            + `duration=${result.durationMs?.toFixed(1) ?? 'unknown'}ms `
+            + `growth=${JSON.stringify(result.growth)} trend=${JSON.stringify(result.trend)}`,
+          );
+          const overWalLimit = result.walBytes >= WAL_WARNING_BYTES;
+          if (overWalLimit && !this.walWarningActive) {
+            safeLog(
+              'warn',
+              `SQLite WAL is ${result.walBytes} bytes; passive checkpointing will continue during maintenance. `
+              + 'Do not delete the WAL or database file while NEXUS CORE is running.',
+            );
+            this.walWarningActive = true;
+          } else if (!overWalLimit) {
+            this.walWarningActive = false;
+          }
+        }
+      }
+      if (tasks.cleanup) {
+        const result = results.cleanup;
+        if (!result?.ok) {
+          safeLog('warn', `SQLite database cleanup failed: ${result?.error?.message || 'no result returned'}`);
+        } else {
+          safeLog(
+            'debug',
+            `SQLite database cleanup: processed=${result.processedMessages} history=${result.messageHistory} `
+            + `silences=${result.individualSilences} runeEvents=${result.runeEvents} `
+            + `profanityEvents=${result.profanityEvents}`,
+          );
+        }
+      }
+      return true;
+    })().catch((error) => {
+      safeLog('warn', `SQLite maintenance run failed: ${error.message}`);
+      return false;
+    }).finally(() => {
+      this.maintenanceRunning = false;
+      this.maintenancePromise = null;
+    });
+    return this.maintenancePromise;
   }
 
   async handleUpsert(socket, { messages, type }) {
@@ -705,11 +1052,17 @@ class MessageHandler {
       }
     }
 
-    this.horus.observeUpsert(socket, msg, {
+    const horusAdmission = this.horus.observeUpsert(socket, msg, {
       chatJid,
       senderJid,
       fromMe: Boolean(key.fromMe),
     });
+    // A false admission is already logged by Horus and is intentionally not queued for retry.
+    if (horusAdmission !== false) {
+      void Promise.resolve(horusAdmission).catch((error) => {
+        this.logger.error(`Horus observation failure: ${error.message}`);
+      });
+    }
 
     const isOwner = Boolean(ownerJid && (senderJid === ownerJid || senderIds.includes(ownerJid)));
     const isSudo = senderIds.some((id) => this.db.isOperator(id));
@@ -883,6 +1236,7 @@ class MessageHandler {
       socket,
       msg,
       chatJid,
+      originalText: text,
       isGroup,
       senderJid,
       botJid,
@@ -913,22 +1267,118 @@ class MessageHandler {
       );
       this.db.recordActivity(senderJid, { groupJid: isGroup ? chatJid : null, isCommand: true });
       this.logger.debug(`Executed ${command.name} in ${Date.now() - startedAt}ms (${isGroup ? 'group' : 'direct'})`);
+      const feedback = this.commandFeedback.get(ctx);
+      await this.finalizeCommandFeedback(ctx, feedback?.outcome || 'success');
     } catch (error) {
+      const feedback = this.commandFeedback.get(ctx);
       if (error instanceof CommandError && error.expose) {
-        await this.safeReply(socket, chatJid, msg, errorResponse(error.message));
+        const response = errorResponse(error.message);
+        if (feedback?.enabled) {
+          await this.finalizeCommandFeedback(
+            ctx,
+            error.code === 'COMMAND_USAGE' ? 'usage' : 'failure',
+            { content: { text: response }, sendOptions: undefined },
+          );
+        } else {
+          await this.safeReply(socket, chatJid, msg, response);
+        }
       } else {
         this.logger.error(`Command ${command.name} failed: ${error.message}`);
-        await this.safeReply(socket, chatJid, msg, errorResponse(
+        const response = errorResponse(
           'The curse collapsed before completion. Nothing was silently accepted.',
-        ));
+        );
+        if (feedback?.enabled) {
+          await this.finalizeCommandFeedback(
+            ctx,
+            'failure',
+            { content: { text: response }, sendOptions: undefined },
+          );
+        } else {
+          await this.safeReply(socket, chatJid, msg, response);
+        }
       }
     }
+  }
+
+  async finalizeCommandFeedback(ctx, outcome, finalResponse = null) {
+    const feedback = this.commandFeedback.get(ctx);
+    if (!feedback?.enabled || feedback.finalized) return;
+
+    feedback.outcome = outcome;
+    feedback.finalized = true;
+    this.sendCommandReaction(feedback, outcome);
+    if (outcome === 'success') {
+      feedback.responses.length = 0;
+      return;
+    }
+
+    if (finalResponse) feedback.responses.push(finalResponse);
+    for (const response of feedback.responses) {
+      this.queueOwnerFeedback(feedback, response);
+    }
+    feedback.responses.length = 0;
+    await feedback.delivery;
+  }
+
+  sendCommandReaction(feedback, outcome) {
+    if (feedback.reactionSent) return;
+    feedback.reactionSent = true;
+
+    const emoji = MALICE_REACTIONS[outcome];
+    if (!emoji || !feedback.chatJid || !feedback.messageKey?.id) {
+      this.logger.warn('MALICE reaction skipped because the outcome or original message context is unavailable.');
+      return;
+    }
+
+    try {
+      Promise.resolve(feedback.socket.sendMessage(feedback.chatJid, {
+        react: { text: emoji, key: feedback.messageKey },
+      })).catch((error) => {
+        this.logger.warn(`MALICE reaction delivery failed: ${error.message}`);
+      });
+    } catch (error) {
+      this.logger.warn(`MALICE reaction delivery failed: ${error.message}`);
+    }
+  }
+
+  queueOwnerFeedback(feedback, response) {
+    feedback.delivery = feedback.delivery.then(async () => {
+      const ownerJid = normalizeJid(feedback.config.ownerJid);
+      if (!ownerJid || !isUserJid(ownerJid)) {
+        this.logger.warn('MALICE owner delivery skipped because OWNER_JID is missing or invalid.');
+        return;
+      }
+
+      if (!feedback.contextSent) {
+        feedback.contextSent = true;
+        try {
+          await feedback.socket.sendMessage(ownerJid, {
+            text: feedback.contextText(feedback.outcome),
+          });
+        } catch (error) {
+          this.logger.warn(`MALICE context delivery failed: ${error.message}`);
+        }
+      }
+
+      const sendOptions = { ...response.sendOptions };
+      delete sendOptions.quoted;
+      try {
+        await feedback.socket.sendMessage(
+          ownerJid,
+          response.content,
+          Object.keys(sendOptions).length ? sendOptions : undefined,
+        );
+      } catch (error) {
+        this.logger.warn(`MALICE response delivery failed: ${error.message}`);
+      }
+    });
   }
 
   createContext({
     socket,
     msg,
     chatJid,
+    originalText,
     isGroup,
     senderJid,
     botJid,
@@ -956,7 +1406,38 @@ class MessageHandler {
           })
         : undefined;
     let aborted = false;
-    return {
+    const feedback = {
+      enabled: this.db.getSettingBool(MALICE_SETTING_KEY, false),
+      outcome: null,
+      finalized: false,
+      responses: [],
+      delivery: Promise.resolve(),
+      contextSent: false,
+      socket,
+      chatJid,
+      messageKey: msg?.key,
+      reactionSent: false,
+      config: this.config,
+      contextText: (outcome) => fullFrame('☥ MALICE FEEDBACK', [
+        `⚡ OUTCOME: ${outcome.toUpperCase()}`,
+        `🌐 ORIGIN: ${isGroup ? `${sanitizeField(group?.name || groupMeta?.subject || 'unknown group', 100)} (${chatJid})` : `Private chat (${chatJid})`}`,
+        `👁 INITIATOR: ${sanitizeField(senderJid, 100)}`,
+        `🔑 MESSAGE ID: ${sanitizeField(msg?.key?.id, 100)}`,
+        `🩸 COMMAND: ${sanitizeField(originalText, 500)}`,
+        'Original response payloads follow in order.',
+      ]),
+    };
+    const captureResponse = (content, sendOptions) => {
+      if (feedback.finalized) return Promise.resolve(null);
+
+      const response = {
+        content: { ...content },
+        sendOptions: { ...sendOptions },
+      };
+      feedback.responses.push(response);
+      return Promise.resolve(null);
+    };
+    const ctx = {
       sock: socket,
       message: msg,
       db: this.db,
@@ -1000,16 +1481,27 @@ class MessageHandler {
         aborted = true;
       },
       isAborted: () => aborted,
+      markUsage: () => {
+        if (!aborted && !feedback.finalized) feedback.outcome = 'usage';
+      },
       reply: (text, options = {}) => {
         if (aborted) return Promise.resolve(null);
+        if (feedback.enabled) {
+          return captureResponse({ text, ...options }, msg ? { quoted: msg } : undefined);
+        }
         return this.safeReply(socket, chatJid, msg, text, options);
       },
       replyContent: (content, options = {}) => {
         if (aborted) return Promise.resolve(null);
+        if (feedback.enabled) {
+          return captureResponse(content, { quoted: msg, ...options });
+        }
         return socket.sendMessage(chatJid, content, { quoted: msg, ...options });
       },
       refreshGroupMeta: () => this.getGroupMetadata(socket, chatJid, { force: true }),
     };
+    this.commandFeedback.set(ctx, feedback);
+    return ctx;
   }
 
   // Routes a plain (non-command) message to the chat's active game, if any.
