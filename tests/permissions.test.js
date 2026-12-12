@@ -30,6 +30,54 @@ test('group admin and creator checks use participant metadata', () => {
   assert.equal(isBotAdmin(groupMeta, 'member@s.whatsapp.net'), false);
 });
 
+test('shared participant aliases cannot confer admin status in either metadata order', () => {
+  const member = { id: 'member@lid', lid: 'shared@lid' };
+  const admin = {
+    id: 'admin@lid',
+    lid: 'shared@lid',
+    phoneNumber: '2348012345678@s.whatsapp.net',
+    admin: 'admin',
+  };
+
+  for (const participants of [[member, admin], [admin, member]]) {
+    const meta = { participants };
+    assert.equal(isGroupAdmin(meta, 'member@lid'), false);
+    assert.equal(isGroupAdmin(meta, 'shared@lid'), false);
+    assert.equal(isGroupAdmin(meta, 'admin@lid'), true);
+    assert.equal(isGroupAdmin(meta, '2348012345678@s.whatsapp.net'), true);
+  }
+});
+
+test('ambiguous participant aliases cannot identify the group creator', () => {
+  const creator = {
+    id: 'creator@lid',
+    lid: 'shared@lid',
+    phoneNumber: '2348000000000@s.whatsapp.net',
+    admin: 'superadmin',
+  };
+  const member = { id: 'member@lid', lid: 'shared@lid' };
+
+  for (const participants of [[creator, member], [member, creator]]) {
+    const meta = { owner: 'shared@lid', participants };
+    assert.equal(isGroupCreator(meta, 'shared@lid'), false);
+    assert.equal(isGroupCreator(meta, 'creator@lid'), true);
+    assert.equal(isGroupCreator(meta, '2348000000000@s.whatsapp.net'), true);
+  }
+});
+
+test('group owner metadata still resolves an unambiguous phone/LID identity', () => {
+  const meta = {
+    owner: '2348000000000@s.whatsapp.net',
+    participants: [{
+      id: 'creator@lid',
+      phoneNumber: '2348000000000@s.whatsapp.net',
+    }],
+  };
+
+  assert.equal(isGroupCreator(meta, 'creator@lid'), true);
+  assert.equal(isGroupCreator(meta, '2348000000000@s.whatsapp.net'), true);
+});
+
 test('public commands are allowed everywhere and group commands need a group', () => {
   assert.equal(checkPermissions({ required: ['public'], isGroup: false }).allowed, true);
   assert.equal(checkPermissions({ required: ['group'], isGroup: false }).allowed, false);

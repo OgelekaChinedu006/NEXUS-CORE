@@ -155,3 +155,16 @@ test('identityJids includes message-level aliases and canonical participant alia
     ['111111111111111@lid', '2348012345678@s.whatsapp.net'],
   );
 });
+
+test('identityJids excludes shared aliases regardless of participant ordering', () => {
+  const member = { id: 'member@lid', lid: 'shared@lid' };
+  const admin = { id: 'admin@lid', lid: 'shared@lid', admin: 'admin' };
+
+  for (const participants of [[member, admin], [admin, member]]) {
+    const meta = { participants };
+    assert.deepEqual(identityJids(meta, 'member@lid'), ['member@lid']);
+    assert.deepEqual(identityJids(meta, 'member@lid', ['shared@lid']), ['member@lid']);
+    assert.deepEqual(identityJids(meta, 'shared@lid'), []);
+    assert.deepEqual(identityJids(meta, 'admin@lid'), ['admin@lid']);
+  }
+});

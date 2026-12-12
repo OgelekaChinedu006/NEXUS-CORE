@@ -773,6 +773,20 @@ test('owner, sudo, admin and ally are exempt from runes; allies have no moderati
   assert.equal(isExemptFromRunes({ senderJid: MEMBER, groupMeta: meta }), false);
 });
 
+test('an ambiguous creator alias cannot grant a Rune exemption', () => {
+  const creator = { id: 'creator@lid', lid: 'shared@lid', admin: 'superadmin' };
+  const member = { id: 'member@lid', lid: 'shared@lid' };
+
+  for (const participants of [[creator, member], [member, creator]]) {
+    assert.equal(isExemptFromRunes({
+      senderJid: 'shared@lid',
+      ownerJid: OWNER,
+      botJid: BOT,
+      groupMeta: { owner: 'shared@lid', participants },
+    }), false);
+  }
+});
+
 test('protocol and nested status-mention wrappers still protect the owner', () => {
   const protocol = {
     key: { id: 'P1', remoteJid: GROUP, participant: MEMBER },
@@ -1218,6 +1232,7 @@ test('spam rune fires once at threshold and does not write generic warnings', as
 test('spam rune counts LID and phone aliases of the same member together', async (t) => {
   const lid = '123456789012345@lid';
   const meta = makeGroupMeta({ extra: [{ id: lid, phoneNumber: MEMBER }] });
+  meta.participants = meta.participants.filter(({ id }) => id !== MEMBER);
   const { db, socket, handler } = createHarness(t, { groupMeta: meta });
   db.ensureGroup(GROUP, 'Test Domain');
   db.runes.setSetting(GROUP, 'spam', { enabled: true, mode: 'grace' });
@@ -2290,6 +2305,7 @@ test('linkrune counters stay independent per user and per rune', async (t) => {
 test('linkrune identity resolution merges LID and phone aliases of the same member', async (t) => {
   const lid = '123456789012345@lid';
   const meta = makeGroupMeta({ extra: [{ id: lid, phoneNumber: MEMBER }] });
+  meta.participants = meta.participants.filter(({ id }) => id !== MEMBER);
   const { db, socket, handler } = createHarness(t, { groupMeta: meta });
   db.ensureGroup(GROUP, 'Test Domain');
   db.runes.setSetting(GROUP, 'link', { enabled: true, mode: 'grace' });

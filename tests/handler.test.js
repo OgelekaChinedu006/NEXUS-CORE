@@ -2037,6 +2037,45 @@ test('owner DM using a LID and remoteJidAlt resolves permission without duplicat
   assert.equal(db.getUser(ownerPhone), null);
 });
 
+test('group owner LID mapped to configured phone JID can run owner-only commands', async (t) => {
+  const ownerPhone = '2349159530797@s.whatsapp.net';
+  const ownerLid = '555555555555555@lid';
+  let executed = 0;
+  const command = makeCommand({
+    permissions: ['owner'],
+    async execute() {
+      executed += 1;
+    },
+  });
+  const groupMeta = {
+    owner: ADMIN,
+    participants: [
+      { id: ownerLid, phoneNumber: ownerPhone },
+      { id: ADMIN, admin: 'superadmin' },
+      { id: BOT, admin: 'admin' },
+    ],
+  };
+  const { handler, socket } = createHarness(t, {
+    commands: [command],
+    config: { ownerJid: ownerPhone },
+    accessMode: 'covenant',
+    groupMeta,
+  });
+
+  await handler.processMessage(socket, {
+    key: {
+      id: 'GROUP-OWNER-LID',
+      remoteJid: GROUP,
+      participant: ownerLid,
+      participantAlt: ownerPhone,
+      fromMe: false,
+    },
+    message: { conversation: '!echo hello' },
+  });
+
+  assert.equal(executed, 1);
+});
+
 test('operator DM using a LID resolves operator command permission', async (t) => {
   const operatorPhone = '2348033300333@s.whatsapp.net';
   let executed = 0;
@@ -2093,6 +2132,127 @@ test('group participantAlt resolves admin permissions from group metadata', asyn
   });
 
   assert.equal(executed, 1);
+});
+
+test('ambiguous group aliases do not grant admin access, independent of participant ordering', async (t) => {
+  for (const [index, participants] of [
+    [
+      { id: 'member@lid', lid: 'shared@lid' },
+      { id: 'admin@lid', lid: 'shared@lid', admin: 'admin' },
+    ],
+    [
+      { id: 'admin@lid', lid: 'shared@lid', admin: 'admin' },
+      { id: 'member@lid', lid: 'shared@lid' },
+    ],
+  ].entries()) {
+    let executed = 0;
+    const command = makeCommand({
+      permissions: ['admin'],
+      async execute() {
+        executed += 1;
+      },
+    });
+    const { socket, handler } = createHarness(t, {
+      commands: [command],
+      groupMeta: { participants },
+    });
+
+    await handler.processMessage(socket, {
+      key: {
+        id: `SHARED-ADMIN-${index}`,
+        remoteJid: GROUP,
+        participant: 'member@lid',
+        fromMe: false,
+      },
+      message: { conversation: '!echo hello' },
+    });
+    assert.equal(executed, 0);
+    assert.match(socket.sent.at(-1).content.text, /AUTHORITY DENIED/);
+
+    await handler.processMessage(socket, {
+      key: {
+        id: `CANONICAL-ADMIN-${index}`,
+        remoteJid: GROUP,
+        participant: 'admin@lid',
+        fromMe: false,
+      },
+      message: { conversation: '!echo hello' },
+    });
+    assert.equal(executed, 1);
+  }
+});
+
+test('ambiguous owner aliases do not authorize in either metadata order', async (t) => {
+  for (const [index, participants] of [
+    [
+      { id: 'member@lid', lid: 'owner-shared@lid' },
+      { id: 'owner@lid', lid: 'owner-shared@lid' },
+    ],
+    [
+      { id: 'owner@lid', lid: 'owner-shared@lid' },
+      { id: 'member@lid', lid: 'owner-shared@lid' },
+    ],
+  ].entries()) {
+    let executed = 0;
+    const command = makeCommand({
+      permissions: ['owner'],
+      async execute() {
+        executed += 1;
+      },
+    });
+    const { socket, handler } = createHarness(t, {
+      commands: [command],
+      config: { ownerJid: 'owner-shared@lid' },
+      groupMeta: { participants },
+    });
+
+    await handler.processMessage(socket, {
+      key: {
+        id: `SHARED-OWNER-${index}`,
+        remoteJid: GROUP,
+        participant: 'member@lid',
+        fromMe: false,
+      },
+      message: { conversation: '!echo hello' },
+    });
+    assert.equal(executed, 0);
+    assert.match(socket.sent.at(-1).content.text, /AUTHORITY DENIED/);
+
+    await handler.processMessage(socket, {
+      key: {
+        id: `AMBIGUOUS-OWNER-${index}`,
+        remoteJid: GROUP,
+        participant: 'owner-shared@lid',
+        fromMe: false,
+      },
+      message: { conversation: '!echo hello' },
+    });
+    assert.equal(executed, 0);
+    assert.match(socket.sent.at(-1).content.text, /AUTHORITY DENIED/);
+
+    let canonicalOwnerExecuted = false;
+    const canonicalOwnerCommand = makeCommand({
+      permissions: ['owner'],
+      async execute() {
+        canonicalOwnerExecuted = true;
+      },
+    });
+    const canonicalOwner = createHarness(t, {
+      commands: [canonicalOwnerCommand],
+      config: { ownerJid: 'owner@lid' },
+      groupMeta: { participants },
+    });
+    await canonicalOwner.handler.processMessage(canonicalOwner.socket, {
+      key: {
+        id: `CANONICAL-OWNER-${index}`,
+        remoteJid: GROUP,
+        participant: 'owner@lid',
+        fromMe: false,
+      },
+      message: { conversation: '!echo hello' },
+    });
+    assert.equal(canonicalOwnerExecuted, true);
+  }
 });
 
 test('ban checks recognize DM and group identities through message aliases', async (t) => {

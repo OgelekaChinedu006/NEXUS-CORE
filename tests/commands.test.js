@@ -865,7 +865,7 @@ test('ambiguous participant aliases fail closed for alliance and moderation comm
     targetJid: ownerAlias,
   });
   await assert.rejects(() => loaded.get('alliance').execute(protectedAlliance.ctx), (error) => {
-    assert.equal(error.code, 'COMMAND_ERROR');
+    assert.equal(error.code, 'COMMAND_USAGE');
     return true;
   });
   assert.equal(db.isAlly(protectedAlliance.ctx.chatJid, unrelated), false);
@@ -878,7 +878,7 @@ test('ambiguous participant aliases fail closed for alliance and moderation comm
       sock,
     });
     await assert.rejects(() => loaded.get(name).execute(protectedContext.ctx), (error) => {
-      assert.equal(error.code, 'COMMAND_ERROR');
+      assert.equal(error.code, 'COMMAND_USAGE');
       return true;
     });
   }

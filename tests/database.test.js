@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { MALICE_SETTING_KEY, NexusDatabase } from '../lib/database.js';
 import { DatabaseMaintenanceRunner } from '../lib/database-maintenance.js';
@@ -539,29 +540,41 @@ test('worker cleanup preserves 24-hour sweep history and persistent records', as
 test('bounded worker cleanup yields between batches for responsive application writes', async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-worker-cleanup-concurrency-'));
   const filePath = path.join(directory, 'nexus.sqlite');
-  let writeDurationMs = null;
+  const cleanupTestSync = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 3);
+  const cleanupState = new Int32Array(cleanupTestSync);
   let applicationWrite = null;
-  let cleanupWasActiveDuringWrite = false;
-  let eligibleRowsAtWrite = 0;
+  let applicationWriter;
+  let applicationWriterExit;
+  let applicationWriterReady;
+  let resolveApplicationWriterReady;
+  const synchronizationErrors = [];
+  const writeDurationsMs = [];
+  const activeTransactions = [];
+  let eventLoopTurnDuringCleanup = false;
   const runner = new DatabaseMaintenanceRunner(filePath, {
-    onProgress: (progress) => {
-      if (progress.table !== 'processedMessages') return;
-      cleanupWasActiveDuringWrite = runner.active;
-      const started = performance.now();
-      applicationWrite.ensureGroup(GROUP, 'Concurrent write');
-      writeDurationMs = performance.now() - started;
-      eligibleRowsAtWrite = applicationWrite.db.prepare(
-        'SELECT COUNT(*) AS count FROM processed_messages WHERE processed_at < ?',
-      ).get(now - 86400).count;
+    workerFactory: (url, options) => {
+      const worker = new Worker(url, {
+        ...options,
+        workerData: { ...options.workerData, cleanupTestSync },
+      });
+      worker.on('error', (error) => { synchronizationErrors.push(error); });
+      worker.on('message', (message) => {
+        if (message?.type !== 'cleanup-transaction-active') return;
+        activeTransactions.push(message.table);
+        synchronizationErrors.push(Atomics.load(cleanupState, 0) === 1 && runner.active);
+        setImmediate(() => {
+          eventLoopTurnDuringCleanup = Atomics.load(cleanupState, 0) === 1 && runner.active;
+          applicationWriter.postMessage({
+            type: 'write-now',
+            table: message.table,
+          });
+        });
+      });
+      return worker;
     },
   });
   applicationWrite = await NexusDatabase.open(filePath, { maintenanceRunner: runner });
   const now = 1_700_100_000;
-  t.after(async () => {
-    await applicationWrite.closeAsync();
-    fs.rmSync(directory, { recursive: true, force: true });
-  });
-
   const insertProcessed = applicationWrite.db.prepare(
     'INSERT INTO processed_messages (message_id, chat_jid, processed_at) VALUES (?, ?, ?)',
   );
@@ -570,25 +583,171 @@ test('bounded worker cleanup yields between batches for responsive application w
       insertProcessed.run(`expired-${index}`, 'chat', now - 86401);
     }
   })();
+  for (let index = 0; index < 101; index += 1) {
+    applicationWrite.messageHistory.index({
+      groupJid: GROUP,
+      senderJid: USER,
+      key: { id: `expired-history-${index}`, remoteJid: GROUP, participant: USER },
+      messageTimestamp: now - (26 * 60 * 60),
+      observedAt: now - (26 * 60 * 60),
+    });
+    applicationWrite.individualSilences.set(
+      GROUP,
+      `expired-silence-${index}@s.whatsapp.net`,
+      { expiresAt: now - 1, moderatorJid: USER },
+    );
+    applicationWrite.runes.recordEvent(`expired-rune-${index}`, 'link', now - 86401);
+    applicationWrite.profanity.claimEvent(`expired-profanity-${index}`, now - 86401);
+  }
+  applicationWrite.db.exec(`
+    CREATE TRIGGER cleanup_test_sync_processed_messages
+    AFTER DELETE ON processed_messages
+    WHEN OLD.message_id = 'expired-0'
+    BEGIN
+      SELECT cleanup_test_sync('processedMessages');
+    END;
+  `);
+  applicationWriterReady = new Promise((resolve) => {
+    resolveApplicationWriterReady = resolve;
+  });
+  applicationWriter = new Worker(`
+    import { parentPort, workerData } from 'node:worker_threads';
+    import { performance } from 'node:perf_hooks';
+    import Database from 'better-sqlite3';
+    const db = new Database(workerData.filePath, { timeout: 5000 });
+    parentPort.postMessage({ type: 'application-write-ready' });
+    parentPort.on('message', (message) => {
+      if (message?.type !== 'write-now') return;
+      const started = performance.now();
+      parentPort.postMessage({
+        type: 'application-write-attempt',
+        table: message.table,
+      });
+      try {
+        db.prepare(
+          'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)',
+        ).run(
+          'concurrency-test-' + message.table,
+          'written',
+          Math.floor(Date.now() / 1000),
+        );
+        parentPort.postMessage({
+          type: 'application-write-complete',
+          durationMs: performance.now() - started,
+        });
+      } catch (error) {
+        parentPort.postMessage({
+          type: 'application-write-failed',
+          message: error.message,
+        });
+      } finally {
+        db.close();
+        parentPort.close();
+      }
+    });
+  `, {
+    eval: true,
+    type: 'module',
+    workerData: {
+      filePath: applicationWrite.filePath,
+    },
+  });
+  applicationWriterExit = new Promise((resolve) => {
+    applicationWriter.once('exit', resolve);
+  });
+  applicationWriter.on('message', (message) => {
+    if (message?.type === 'application-write-ready') {
+      resolveApplicationWriterReady();
+    } else if (message?.type === 'application-write-attempt') {
+      synchronizationErrors.push(
+        Atomics.load(cleanupState, 0) === 1 && runner.active,
+      );
+      Atomics.store(cleanupState, 1, 1);
+      Atomics.notify(cleanupState, 1);
+    } else if (message?.type === 'application-write-complete') {
+      writeDurationsMs.push(message.durationMs);
+    } else if (message?.type === 'application-write-failed') {
+      synchronizationErrors.push(new Error(message.message));
+      Atomics.store(cleanupState, 1, 1);
+      Atomics.notify(cleanupState, 1);
+    }
+  });
+  applicationWriter.on('error', (error) => {
+    synchronizationErrors.push(error);
+    Atomics.store(cleanupState, 1, 1);
+    Atomics.notify(cleanupState, 1);
+    resolveApplicationWriterReady();
+  });
+  await applicationWriterReady;
+  t.after(async () => {
+    await applicationWriter.terminate();
+    await applicationWrite.closeAsync();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
 
   const result = await applicationWrite.runMaintenanceAsync({
     cleanup: true,
     cleanupNowSeconds: now,
   });
+  await applicationWriterExit;
 
   assert.equal(result.ok, true);
   assert.equal(result.results.cleanup.ok, true);
   assert.equal(result.results.cleanup.batchLimitPerTable, 100);
   assert.equal(result.results.cleanup.processedMessages, 100);
+  assert.equal(result.results.cleanup.messageHistory, 100);
+  assert.equal(result.results.cleanup.individualSilences, 100);
+  assert.equal(result.results.cleanup.runeEvents, 100);
+  assert.equal(result.results.cleanup.profanityEvents, 100);
   assert.equal(result.results.cleanup.batches.processedMessages.hasMore, true);
-  assert.equal(cleanupWasActiveDuringWrite, true);
-  assert.ok(eligibleRowsAtWrite > 0);
-  assert.ok(writeDurationMs < 1000, `application write took ${writeDurationMs}ms`);
-  assert.equal(applicationWrite.getGroup(GROUP).name, 'Concurrent write');
+  assert.equal(result.results.cleanup.batches.messageHistory.hasMore, true);
+  assert.equal(result.results.cleanup.batches.individualSilences.hasMore, true);
+  assert.equal(result.results.cleanup.batches.runeEvents.hasMore, true);
+  assert.equal(result.results.cleanup.batches.profanityEvents.hasMore, true);
+  assert.deepEqual(activeTransactions, ['processedMessages']);
+  assert.deepEqual(synchronizationErrors, [true, true]);
+  assert.equal(eventLoopTurnDuringCleanup, true);
+  assert.equal(writeDurationsMs.length, 1);
+  assert.ok(writeDurationsMs[0] < 1000, `application write took ${writeDurationsMs[0]}ms`);
+  assert.equal(applicationWrite.db.prepare(
+    'SELECT value FROM settings WHERE key = ?',
+  ).get('concurrency-test-processedMessages').value, 'written');
   assert.equal(
     applicationWrite.db.prepare('SELECT COUNT(*) AS count FROM processed_messages').get().count,
     9900,
   );
+  assert.equal(
+    applicationWrite.db.prepare('SELECT COUNT(*) AS count FROM message_history').get().count,
+    1,
+  );
+  assert.equal(
+    applicationWrite.db.prepare('SELECT COUNT(*) AS count FROM individual_silences').get().count,
+    1,
+  );
+  assert.equal(
+    applicationWrite.db.prepare('SELECT COUNT(*) AS count FROM rune_events').get().count,
+    1,
+  );
+  assert.equal(
+    applicationWrite.db.prepare('SELECT COUNT(*) AS count FROM profanity_events').get().count,
+    1,
+  );
+  const nextRun = await applicationWrite.runMaintenanceAsync({
+    cleanup: true,
+    cleanupNowSeconds: now,
+  });
+  assert.equal(nextRun.ok, true);
+  assert.equal(nextRun.results.cleanup.processedMessages, 100);
+  assert.equal(nextRun.results.cleanup.batches.processedMessages.hasMore, true);
+  for (const category of [
+    'messageHistory',
+    'individualSilences',
+    'runeEvents',
+    'profanityEvents',
+  ]) {
+    assert.equal(nextRun.results.cleanup[category], 1);
+    assert.equal(nextRun.results.cleanup.batches[category].hasMore, false);
+  }
 });
 
 test('missing database file diagnostics remain unavailable', (t) => {

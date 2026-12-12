@@ -1064,7 +1064,7 @@ class MessageHandler {
       });
     }
 
-    const isOwner = Boolean(ownerJid && (senderJid === ownerJid || senderIds.includes(ownerJid)));
+    const isOwner = Boolean(ownerJid && senderIds.includes(normalizeJid(ownerJid)));
     const isSudo = senderIds.some((id) => this.db.isOperator(id));
 
     const group = isGroup
