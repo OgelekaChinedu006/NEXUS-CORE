@@ -34,11 +34,14 @@ export default {
 
     const maxMentions = resolveMaxMentions(ctx.config);
     if (maxMentions > 0 && participants.length > maxMentions) {
+      const prefix = ctx.prefix || '!';
       await ctx.reply(
         fullFrame('☠️ DOMAIN TOO VAST', [
           `🩸 SOULS: ${participants.length}`,
           `⛓ SAFE LIMIT: ${maxMentions}`,
-          'The gathering would break. No souls were named.',
+          'No CONVERGE mentions were sent.',
+          'SUMMON is the full-coverage alternative.',
+          `Temporary text command for this group: ${prefix}summon`,
         ]),
       );
       return;

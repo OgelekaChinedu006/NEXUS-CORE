@@ -48,6 +48,10 @@ import {
   resolveProfanitySetting,
 } from '../lib/profanity.js';
 import { resolveCategoryTrigger } from '../lib/registry.js';
+import {
+  executeModerationAction,
+  moderationGatewayDecision,
+} from '../lib/moderation-gateway.js';
 
 const WRAPPER_KEYS = [
   'ephemeralMessage',
@@ -293,6 +297,9 @@ class MessageHandler {
     this.statusCache = createStatusCache();
     this.joinTracker = createJoinTracker();
     this.prefixFlood = createPrefixFloodTracker();
+    this.unsubscribeProtection = this.db.protection?.subscribe?.((aliases) => {
+      this.prefixFlood.clearUsers(aliases);
+    }) || null;
     this.crushRemovals = new Map();
     this.pruning = false;
     this.shuttingDown = false;
@@ -404,6 +411,8 @@ class MessageHandler {
     this.shutdownPromise = (async () => {
       const gamesIdle = this.games.shutdown();
       this.detach();
+      this.unsubscribeProtection?.();
+      this.unsubscribeProtection = null;
       this.sweepConfirmations.clear();
       if (this.pruneTimer) {
         clearInterval(this.pruneTimer);
@@ -807,7 +816,16 @@ class MessageHandler {
     const isAlly = senderIds.some((id) => this.db.isAlly(groupJid, id));
     const botJid = normalizeJid(socket.user?.id);
 
-    if (isExemptFromRunes({
+    const gatewayDecision = moderationGatewayDecision({
+      db: this.db,
+      feature: 'groupstatus',
+      targetJid: authorJid,
+      groupJid,
+      groupMeta,
+    });
+    const explicitBan = gatewayDecision.reason === 'global-ban'
+      || gatewayDecision.reason === 'group-ban';
+    if (gatewayDecision.exempt || (!explicitBan && isExemptFromRunes({
       senderJid: authorJid,
       botJid,
       ownerJid: this.config.ownerJid,
@@ -818,7 +836,7 @@ class MessageHandler {
       isSudo,
       isAdmin,
       isAlly,
-    })) return;
+    }))) return;
 
     const eventId = `groupstatus:${groupJid}:${messageId}`;
     if (!this.db.runes.claimEvent(eventId, 'groupstatus')) return;
@@ -831,19 +849,34 @@ class MessageHandler {
         reason: 'The vessel is not a group admin and cannot revoke Group Status publications.',
       };
     } else {
-      revokeResult = await revokeGroupStatus(socket, {
+      const execution = await executeModerationAction({
+        db: this.db,
+        feature: 'groupstatus',
+        targetJid: authorJid,
+        groupJid,
+        groupMeta,
+        action: 'group-status-revocation',
+      }, () => revokeGroupStatus(socket, {
         groupJid,
         messageId,
         authorJid,
         logger: this.logger,
-      });
+      }));
+      if (execution.exempt) return;
+      revokeResult = execution.failed
+        ? {
+            relaySucceeded: false,
+            deletionConfirmed: false,
+            reason: `Group Status revoke failed: ${execution.error}`,
+          }
+        : execution.result;
     }
 
     const extraLines = revokeResult.relaySucceeded
       ? ['The revoke was relayed; WhatsApp deletion confirmation is unavailable.']
       : [`Group Status revoke failed: ${revokeResult.reason}`];
 
-    await enforceRuneViolation({
+    const result = await enforceRuneViolation({
       db: this.db,
       sock: socket,
       logger: this.logger,
@@ -908,7 +941,16 @@ class MessageHandler {
     const isSudo = senderIds.some((id) => this.db.isOperator(id));
     const isAdmin = senderIds.some((id) => isGroupAdmin(groupMeta, id));
     const isAlly = senderIds.some((id) => this.db.isAlly(protectedGroup, id));
-    if (isExemptFromRunes({
+    const protection = moderationGatewayDecision({
+      db: this.db,
+      feature: 'mention',
+      targetJid: senderJid,
+      groupJid: protectedGroup,
+      groupMeta,
+    });
+    if (protection.exempt) return;
+    const explicitBan = protection.reason === 'global-ban' || protection.reason === 'group-ban';
+    if (!explicitBan && isExemptFromRunes({
       senderJid,
       botJid,
       ownerJid: this.config.ownerJid,
@@ -1645,10 +1687,25 @@ class MessageHandler {
       for (const gid of targets) {
         const mentionSetting = resolveMentionRuneSetting(this.db, gid);
         if (!mentionSetting.enabled) continue;
+        const exemption = moderationGatewayDecision({
+          db: this.db,
+          feature: 'mention',
+          targetJid: senderJid,
+          groupJid: chatJid,
+          groupMeta,
+        });
+        if (exemption.exempt || isExemptFromRunes({
+          senderJid,
+          botJid,
+          ownerJid: this.config.ownerJid,
+          groupMeta,
+          groupJid: chatJid,
+          db: this.db,
+        })) return false;
         const eventId = `mention:${chatJid}:${msg.key?.id || ''}`;
         if (!this.db.runes.claimEvent(eventId, 'mention')) return true;
         const targetMsg = moderationTargetMessage(msg);
-        await enforceRuneViolation({
+        const result = await enforceRuneViolation({
           db: this.db,
           sock: socket,
           logger: this.logger,
@@ -1663,12 +1720,27 @@ class MessageHandler {
           botJid,
           deleteOffending: canDeleteIncomingContent(targetMsg),
         });
-        return true;
+        return !result.exempt;
       }
     }
 
     const linkSetting = resolveRuneSetting(this.db, chatJid, 'link');
     if (linkSetting.enabled && detectLink(text, unwrapped)) {
+      const exemption = moderationGatewayDecision({
+        db: this.db,
+        feature: 'link',
+        targetJid: senderJid,
+        groupJid: chatJid,
+        groupMeta,
+      });
+      if (exemption.exempt || isExemptFromRunes({
+        senderJid,
+        botJid,
+        ownerJid: this.config.ownerJid,
+        groupMeta,
+        groupJid: chatJid,
+        db: this.db,
+      })) return false;
       const eventId = `link:${chatJid}:${msg.key?.id || ''}`;
       if (!this.db.runes.claimEvent(eventId, 'link')) return true;
       return this.enforceGroupRune({
@@ -1692,7 +1764,13 @@ class MessageHandler {
         groupMeta,
         groupJid: chatJid,
         db: this.db,
-      });
+      }) || moderationGatewayDecision({
+        db: this.db,
+        feature: `media:${mediaCategory}`,
+        targetJid: senderJid,
+        groupJid: chatJid,
+        groupMeta,
+      }).exempt;
       if (mediaSetting.enabled && !exempt) {
         const eventId = `media:${chatJid}:${msg.key?.id || ''}`;
         if (msg.key?.id && !this.db.runes.claimEvent(eventId, mediaCategory)) return true;
@@ -1712,9 +1790,24 @@ class MessageHandler {
 
     const profanitySetting = resolveProfanitySetting(this.db, chatJid);
     if (profanitySetting.enabled && containsProfanity(text, this.config.security.profanityWords)) {
+      const exemption = moderationGatewayDecision({
+        db: this.db,
+        feature: 'profanity',
+        targetJid: senderJid,
+        groupJid: chatJid,
+        groupMeta,
+      });
+      if (exemption.exempt || isExemptFromRunes({
+        senderJid,
+        botJid,
+        ownerJid: this.config.ownerJid,
+        groupMeta,
+        groupJid: chatJid,
+        db: this.db,
+      })) return false;
       const eventId = `profanity:${chatJid}:${msg.key?.id || ''}`;
       if (!this.db.profanity.claimEvent(eventId)) return true;
-      await enforceProfanityViolation({
+      const result = await enforceProfanityViolation({
         db: this.db,
         sock: socket,
         logger: this.logger,
@@ -1726,14 +1819,14 @@ class MessageHandler {
         groupMeta,
         botJid,
       });
-      return true;
+      return !result.exempt;
     }
 
     return false;
   }
 
   async enforceGroupRune({ socket, msg, chatJid, senderJid, groupMeta, botJid, setting }) {
-    await enforceRuneViolation({
+    const result = await enforceRuneViolation({
       db: this.db,
       sock: socket,
       logger: this.logger,
@@ -1748,7 +1841,7 @@ class MessageHandler {
       botJid,
       deleteOffending: true,
     });
-    return true;
+    return !result.exempt;
   }
 
   async applySpamRune({
@@ -1763,6 +1856,21 @@ class MessageHandler {
     now,
     setting,
   }) {
+    const spamExempt = moderationGatewayDecision({
+      db: this.db,
+      feature: 'spam',
+      targetJid: senderJid,
+      groupJid: chatJid,
+      groupMeta,
+    }).exempt || isExemptFromRunes({
+      senderJid,
+      botJid,
+      ownerJid: this.config.ownerJid,
+      groupMeta,
+      groupJid: chatJid,
+      db: this.db,
+    });
+    if (spamExempt) return false;
     const legacy = setting.source === 'legacy';
     const limits = legacy
       ? {
@@ -1790,14 +1898,30 @@ class MessageHandler {
     if (!observed.hit) return false;
     if (!this.db.runes.claimEvent(eventId, 'spam')) return true;
 
+    const deleteSpamMessage = async (targetMsg) => {
+      const execution = await executeModerationAction({
+        db: this.db,
+        feature: 'spam',
+        targetJid: senderJid,
+        groupJid: chatJid,
+        groupMeta,
+        action: 'spam-message-deletion',
+      }, () => deleteRuneMessage(socket, chatJid, targetMsg, this.logger));
+      if (execution.exempt) return { ok: true, exempt: true };
+      if (execution.failed) return { ok: false, reason: execution.error };
+      return execution.result;
+    };
+
     const extraLines = [];
     for (const copy of observed.extraDeletes || []) {
-      const result = await deleteRuneMessage(socket, chatJid, copy, this.logger);
+      const result = await deleteSpamMessage(copy);
+      if (result.exempt) return false;
       if (!result.ok) extraLines.push(`Repeat delete failed: ${result.reason}`);
     }
 
     if (!observed.enforce) {
-      const deletion = await deleteRuneMessage(socket, chatJid, msg, this.logger);
+      const deletion = await deleteSpamMessage(msg);
+      if (deletion.exempt) return false;
       if (!deletion.ok) extraLines.push(`Delete failed: ${deletion.reason}`);
       if (extraLines.length) {
         try {
@@ -1809,7 +1933,7 @@ class MessageHandler {
       return true;
     }
 
-    await enforceRuneViolation({
+    const result = await enforceRuneViolation({
       db: this.db,
       sock: socket,
       logger: this.logger,
@@ -1825,7 +1949,7 @@ class MessageHandler {
       deleteOffending: true,
       extraLines,
     });
-    return true;
+    return !result.exempt;
   }
 
   async applyBotRune({ socket, msg, chatJid, senderJid, groupMeta, botJid, text, mentions, now }) {
@@ -1833,6 +1957,18 @@ class MessageHandler {
     if (!setting.enabled) return false;
 
     const senderKeys = identityJids(groupMeta, senderJid);
+    const protection = moderationGatewayDecision({
+      db: this.db,
+      feature: 'bot',
+      targetJid: senderJid,
+      groupJid: chatJid,
+      groupMeta,
+    });
+    if (protection.exempt) {
+      this.prefixFlood.clearUsers(senderKeys);
+      return false;
+    }
+
     let prefixTimestamps = [];
     if (detectKnownBotPrefix(text)) {
       prefixTimestamps = this.prefixFlood.record(chatJid, senderKeys, now);
@@ -1871,6 +2007,7 @@ class MessageHandler {
     if (result.failures?.length) {
       this.logger.warn(`Bot Rune crush incomplete: ${result.failures.join('; ')}`);
     }
+    if (result.exempt) return false;
     return true;
   }
 

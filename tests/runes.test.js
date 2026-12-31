@@ -49,6 +49,7 @@ import {
 } from '../lib/rune-engine.js';
 import { executeRuneCommand } from '../lib/rune-commands.js';
 import { loadCommands } from '../lib/registry.js';
+import condemnCommand from '../commands/domain/condemn.js';
 
 const GROUP = '120363000000000000@g.us';
 const OTHER_GROUP = '120363111111111111@g.us';
@@ -925,6 +926,48 @@ test('prefix flood pruning replaces buckets with only unexpired timestamps', () 
   assert.equal(tracker.size, 0);
 });
 
+test('Bot Rune clears prefix history when protection starts and ends', async (t) => {
+  const { db, socket, handler, meta } = createHarness(t, { botAdmin: true });
+  db.ensureGroup(GROUP, 'Test Domain');
+  db.runes.setSetting(GROUP, 'bot', { enabled: true, mode: 'crush' });
+  const now = Date.now();
+  handler.joinTracker.record(GROUP, MEMBER, now);
+  const invoke = (at, id) => handler.applyBotRune({
+    socket,
+    msg: {
+      key: { id, remoteJid: GROUP, participant: MEMBER },
+      message: { groupInviteMessage: { groupJid: GROUP } },
+    },
+    chatJid: GROUP,
+    senderJid: MEMBER,
+    groupMeta: meta,
+    botJid: BOT,
+    text: '!bot',
+    mentions: [],
+    now: at,
+  });
+
+  await invoke(now, 'BOT-TRACK-1');
+  assert.equal(handler.prefixFlood.get(GROUP, MEMBER, now).length, 1);
+  db.protection.grantElevate({ targetJid: MEMBER, featureId: 'bot' });
+  assert.deepEqual(handler.prefixFlood.get(GROUP, MEMBER, now), []);
+
+  await invoke(now + 100, 'BOT-PROTECTED-1');
+  await invoke(now + 200, 'BOT-PROTECTED-2');
+  assert.deepEqual(handler.prefixFlood.get(GROUP, MEMBER, now + 200), []);
+  assert.deepEqual(socket.removed, []);
+
+  assert.equal(db.protection.stripElevate({
+    targetJid: MEMBER,
+    featureId: 'bot',
+  }).removed, true);
+  await invoke(now + 300, 'BOT-REVOKED-1');
+  await invoke(now + 400, 'BOT-REVOKED-2');
+  assert.deepEqual(socket.removed, []);
+  await invoke(now + 500, 'BOT-REVOKED-3');
+  assert.deepEqual(socket.removed, [MEMBER]);
+});
+
 test('crush removal guard expires so later eligible removal can proceed', async () => {
   const now = Date.now();
   const signals = crushSignals({
@@ -1051,6 +1094,80 @@ test('call exile rejects and blocks on the first violation without a preliminary
   assert.equal(duplicate.skipped, true);
   assert.equal(duplicate.reason, 'duplicate');
   assert.equal(sock.blocked.length, 1);
+});
+
+test('Call Rune checks global bans before privileged and protection exemptions', async (t) => {
+  const enabledCallRune = (db) => {
+    db.runes.setSetting(GLOBAL_RUNE_SCOPE, 'call', { enabled: true, mode: 'grace' });
+  };
+  const handleCall = (db, sock, id, from) => handleCallRune({
+    db,
+    sock,
+    logger,
+    ownerJid: OWNER,
+    botJid: BOT,
+    callEvent: { id, from, status: 'offer' },
+  });
+
+  const privilegedBannedDb = freshDb(t);
+  enabledCallRune(privilegedBannedDb);
+  privilegedBannedDb.addOperator(SUDO, OWNER);
+  privilegedBannedDb.banGlobal(SUDO, 'explicit ban', OWNER);
+  const privilegedBannedSocket = makeSocket();
+  const privilegedBanned = await handleCall(
+    privilegedBannedDb,
+    privilegedBannedSocket,
+    'BANNED-SUDO-CALL',
+    SUDO,
+  );
+  assert.equal(privilegedBanned.skipped, false);
+  assert.equal(privilegedBanned.rejected, true);
+  assert.equal(privilegedBannedDb.runes.hasEvent('BANNED-SUDO-CALL', 'call'), true);
+  assert.equal(privilegedBannedDb.runes.getViolationCount(GLOBAL_RUNE_SCOPE, SUDO, 'call'), 1);
+
+  const privilegedDb = freshDb(t);
+  enabledCallRune(privilegedDb);
+  privilegedDb.addOperator(SUDO, OWNER);
+  const privilegedSocket = makeSocket();
+  const privileged = await handleCall(privilegedDb, privilegedSocket, 'SUDO-CALL', SUDO);
+  assert.equal(privileged.skipped, true);
+  assert.equal(privileged.reason, 'privileged-caller');
+  assert.equal(privilegedDb.runes.hasEvent('SUDO-CALL', 'call'), false);
+  assert.equal(privilegedDb.runes.getViolationCount(GLOBAL_RUNE_SCOPE, SUDO, 'call'), 0);
+  assert.equal(privilegedSocket.rejected.length, 0);
+
+  for (const [jid, protectionType] of [[CALLER, 'exalt'], [OTHER, 'elevate']]) {
+    const db = freshDb(t);
+    enabledCallRune(db);
+    if (protectionType === 'exalt') {
+      db.protection.grantExalt({ targetJid: jid });
+    } else {
+      db.protection.grantElevate({ targetJid: jid, featureId: 'call' });
+    }
+    db.banGlobal(jid, 'explicit ban', OWNER);
+    const sock = makeSocket();
+    const result = await handleCall(db, sock, `BANNED-${protectionType}`, jid);
+    assert.equal(result.skipped, false, `${protectionType} must not override a global ban`);
+    assert.equal(result.rejected, true);
+    assert.equal(db.runes.hasEvent(`BANNED-${protectionType}`, 'call'), true);
+    assert.equal(db.runes.getViolationCount(GLOBAL_RUNE_SCOPE, jid, 'call'), 1);
+  }
+
+  const protectedDb = freshDb(t);
+  enabledCallRune(protectedDb);
+  protectedDb.protection.grantExalt({ targetJid: CALLER });
+  protectedDb.protection.grantElevate({ targetJid: OTHER, featureId: 'call' });
+  const protectedSocket = makeSocket();
+  for (const [jid, id] of [[CALLER, 'EXALT-CALL'], [OTHER, 'ELEVATE-CALL']]) {
+    const result = await handleCall(protectedDb, protectedSocket, id, jid);
+    assert.equal(result.skipped, true);
+    assert.equal(result.exempt, true);
+    assert.equal(protectedDb.runes.hasEvent(id, 'call'), false);
+    assert.equal(protectedDb.runes.getViolationCount(GLOBAL_RUNE_SCOPE, jid, 'call'), 0);
+  }
+  assert.equal(protectedSocket.rejected.length, 0);
+  assert.equal(protectedSocket.blocked.length, 0);
+  assert.equal(protectedSocket.sent.length, 0);
 });
 
 test('call rune counters are independent per caller and isolated from other runes', async (t) => {
@@ -3318,4 +3435,330 @@ test('vigil reports rune settings alongside legacy wards', async (t) => {
   assert.match(text, /MENTION RUNE: ACTIVE \(MERCY \/ KICK\)/);
   assert.match(text, /BOT RUNE: DORMANT/);
   assert.match(text, /PROFANITY WARD: ACTIVE/);
+});
+
+test('ELEVATE bypasses link, mention, media, and profanity enforcement paths', async (t) => {
+  const { db, socket, handler, meta } = createHarness(t);
+  db.ensureGroup(GROUP, 'Test Domain');
+  const cases = [
+    {
+      feature: 'link',
+      setting: () => db.runes.setSetting(GROUP, 'link', { enabled: true, mode: 'exile' }),
+      msg: makeMessage({ id: 'PROTECTED-LINK', text: 'https://example.com' }),
+      text: 'https://example.com',
+    },
+    {
+      feature: 'mention',
+      setting: () => db.runes.setSetting(GROUP, 'mention', { enabled: true, mode: 'exile' }),
+      msg: groupMentionMessage({ id: 'PROTECTED-MENTION' }),
+      text: 'check this group',
+    },
+    ...MEDIA_RUNE_CATEGORIES.map((category) => ({
+      feature: `media:${category}`,
+      setting: () => db.runes.setSetting(GROUP, category, { enabled: true, mode: 'exile' }),
+      msg: makeMessage({
+        id: `PROTECTED-MEDIA-${category}`,
+        message: ({
+          sticker: { stickerMessage: {} },
+          image: { imageMessage: {} },
+          video: { videoMessage: {} },
+          audio: { audioMessage: {} },
+          document: { documentMessage: {} },
+        })[category],
+      }),
+      text: '',
+    })),
+    {
+      feature: 'profanity',
+      setting: () => db.profanity.setSetting(GROUP, {
+        enabled: true,
+        mode: 'exile',
+        punishment: 'kick',
+      }),
+      msg: makeMessage({ id: 'PROTECTED-PROFANITY', text: 'badword' }),
+      text: 'badword',
+    },
+  ];
+
+  for (const entry of cases) {
+    entry.setting();
+    db.protection.grantElevate({
+      groupMeta: meta,
+      targetJid: MEMBER,
+      aliases: [MEMBER],
+      featureId: entry.feature,
+    });
+    assert.equal(
+      db.protection.isElevated(entry.feature, meta, MEMBER, [MEMBER]),
+      true,
+      `${entry.feature} grant should be active`,
+    );
+    const handled = await handler.applySecurityFilters({
+      socket,
+      msg: entry.msg,
+      chatJid: GROUP,
+      senderJid: MEMBER,
+      group: db.ensureGroup(GROUP, 'Test Domain'),
+      groupMeta: meta,
+      botJid: BOT,
+      text: entry.text,
+      isCommand: false,
+    });
+    assert.equal(handled, false, `${entry.feature} should let protected messages continue`);
+    const eventId = `${entry.feature === 'profanity' ? 'profanity' : entry.feature.startsWith('media:') ? 'media' : entry.feature}:${GROUP}:${entry.msg.key.id}`;
+    if (entry.feature === 'profanity') {
+      assert.equal(db.profanity.hasEvent(eventId), false);
+      assert.equal(db.profanity.getViolationCount(GROUP, MEMBER), 0);
+    } else {
+      const rune = entry.feature.startsWith('media:') ? entry.feature.slice('media:'.length) : entry.feature;
+      assert.equal(db.runes.hasEvent(eventId, rune), false);
+      assert.equal(db.runes.getViolationCount(GROUP, MEMBER, rune), 0);
+    }
+  }
+
+  assert.equal(socket.sent.length, 0);
+  assert.equal(socket.removed.length, 0);
+});
+
+test('EXALT stops Spam Rune continued-burst deletes after protection is granted', async (t) => {
+  const { db, socket, handler, meta } = createHarness(t);
+  db.ensureGroup(GROUP, 'Test Domain');
+  db.runes.setSetting(GROUP, 'spam', { enabled: true, mode: 'mercy' });
+  handler.spamTracker = {
+    observe() {
+      db.protection.grantExalt({
+        groupMeta: meta,
+        targetJid: MEMBER,
+        aliases: [MEMBER],
+      });
+      return {
+        duplicate: false,
+        hit: true,
+        enforce: false,
+        extraDeletes: [makeMessage({ id: 'OLD-SPAM-COPY' })],
+      };
+    },
+  };
+
+  const handled = await handler.applySpamRune({
+    socket,
+    msg: makeMessage({ id: 'SPAM-CURRENT' }),
+    chatJid: GROUP,
+    senderJid: MEMBER,
+    senderKeys: [MEMBER],
+    groupMeta: meta,
+    botJid: BOT,
+    text: 'repeated message',
+    now: Date.now(),
+    setting: resolveRuneSetting(db, GROUP, 'spam'),
+  });
+
+  assert.equal(handled, false);
+  assert.equal(socket.sent.length, 0);
+});
+
+test('protected Spam Rune detections skip tracker state and event claims', async (t) => {
+  const { db, socket, handler, meta } = createHarness(t);
+  db.ensureGroup(GROUP, 'Test Domain');
+  db.runes.setSetting(GROUP, 'spam', { enabled: true, mode: 'mercy' });
+  db.protection.grantExalt({ groupMeta: meta, targetJid: MEMBER });
+  let observed = 0;
+  handler.spamTracker = {
+    observe() {
+      observed += 1;
+      return {
+        duplicate: false,
+        hit: true,
+        enforce: false,
+        extraDeletes: [makeMessage({ id: 'PROTECTED-OLD-SPAM' })],
+      };
+    },
+  };
+  const message = makeMessage({ id: 'PROTECTED-SPAM' });
+
+  const handled = await handler.applySpamRune({
+    socket,
+    msg: message,
+    chatJid: GROUP,
+    senderJid: MEMBER,
+    senderKeys: [MEMBER],
+    groupMeta: meta,
+    botJid: BOT,
+    text: 'repeated message',
+    now: Date.now(),
+    setting: resolveRuneSetting(db, GROUP, 'spam'),
+  });
+
+  assert.equal(handled, false);
+  assert.equal(observed, 0);
+  assert.equal(db.runes.hasEvent(`spam:${GROUP}:${message.key.id}`, 'spam'), false);
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'spam'), 0);
+  assert.equal(socket.sent.length, 0);
+});
+
+test('ELEVATE bypasses Bot Rune removal, Call Rune rejection and blocking, and Group Status revocation', async (t) => {
+  const { db, socket, handler, meta } = createHarness(t);
+  db.ensureGroup(GROUP, 'Test Domain');
+  db.runes.setSetting(GROUP, 'bot', { enabled: true, mode: 'crush' });
+  handler.joinTracker.record(GROUP, MEMBER, Date.now());
+  db.protection.grantElevate({
+    groupMeta: meta,
+    targetJid: MEMBER,
+    aliases: [MEMBER],
+    featureId: 'bot',
+  });
+  const mentions = Array.from({ length: 10 }, (_, index) => `${200 + index}@s.whatsapp.net`);
+  const inviteText = 'join https://chat.whatsapp.com/AbCdEfGhIjK';
+  const botHandled = await handler.applyBotRune({
+    socket,
+    msg: makeMessage({
+      id: 'PROTECTED-BOT-CRUSH',
+      text: inviteText,
+      message: {
+        extendedTextMessage: {
+          text: inviteText,
+          contextInfo: { mentionedJid: mentions },
+        },
+      },
+    }),
+    chatJid: GROUP,
+    senderJid: MEMBER,
+    groupMeta: meta,
+    botJid: BOT,
+    text: inviteText,
+    mentions,
+    now: Date.now(),
+  });
+  assert.equal(botHandled, false);
+  assert.equal(socket.removed.length, 0);
+
+  db.runes.setSetting(GLOBAL_RUNE_SCOPE, 'call', { enabled: true, mode: 'exile' });
+  db.protection.grantElevate({
+    targetJid: CALLER,
+    aliases: [CALLER],
+    featureId: 'call',
+  });
+  const callResult = await handleCallRune({
+    db,
+    sock: socket,
+    logger,
+    ownerJid: OWNER,
+    botJid: BOT,
+    callEvent: { id: 'PROTECTED-CALL', from: CALLER, status: 'offer' },
+  });
+  assert.equal(callResult.exempt, true);
+  assert.equal(socket.rejected.length, 0);
+  assert.equal(socket.blocked.length, 0);
+  assert.equal(db.runes.hasEvent('PROTECTED-CALL', 'call'), false);
+  assert.equal(db.runes.getViolationCount(GLOBAL_RUNE_SCOPE, CALLER, 'call'), 0);
+
+  db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'exile' });
+  db.protection.grantExalt({
+    groupMeta: meta,
+    targetJid: MEMBER,
+    aliases: [MEMBER],
+  });
+  await handler.handleGroupStatus(socket, makeMessage({ id: 'STATUS-EVENT' }), {
+    groupJid: GROUP,
+    messageId: 'PROTECTED-STATUS',
+    authorJid: MEMBER,
+  });
+  assert.equal(db.runes.hasEvent(`groupstatus:${GROUP}:PROTECTED-STATUS`, 'groupstatus'), false);
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'groupstatus'), 0);
+});
+
+test('verified call JID mappings combine split EXALT and ELEVATE records safely', async (t) => {
+  const db = freshDb(t);
+  const socket = makeSocket();
+  const lid = '123456789012345@lid';
+  const phone = '123456789012345@s.whatsapp.net';
+  db.runes.setSetting(GLOBAL_RUNE_SCOPE, 'call', { enabled: true, mode: 'exile' });
+  db.protection.grantExalt({ targetJid: lid });
+  db.protection.grantElevate({ targetJid: phone, featureId: 'link' });
+
+  const result = await handleCallRune({
+    db,
+    sock: socket,
+    logger,
+    ownerJid: OWNER,
+    botJid: BOT,
+    callEvent: {
+      id: 'CALL-SPLIT-IDENTITY',
+      from: lid,
+      callerPn: phone,
+      status: 'offer',
+    },
+  });
+
+  assert.equal(result.exempt, true);
+  assert.equal(socket.rejected.length, 0);
+  assert.equal(socket.blocked.length, 0);
+  assert.equal(db.protection.isExalted(null, phone), true);
+  assert.equal(db.protection.listExalt().length, 1);
+});
+
+test('manual condemn warning thresholds remain deliberate for EXALT and ELEVATE targets', async (t) => {
+  const { db, socket, meta } = createHarness(t);
+  const group = { ...db.ensureGroup(GROUP, 'Test Domain'), max_warnings: 1 };
+  db.protection.grantExalt({ groupMeta: meta, targetJid: OTHER });
+  const exaltContext = runeCtx(db, {
+    sock: socket,
+    group,
+    groupMeta: meta,
+    targetJid: OTHER,
+  }).ctx;
+
+  await condemnCommand.execute(exaltContext);
+  assert.equal(db.countWarnings(GROUP, OTHER), 0);
+  assert.deepEqual(socket.removed, [OTHER]);
+
+  db.protection.grantElevate({
+    groupMeta: meta,
+    targetJid: MEMBER,
+    featureId: 'profanity',
+  });
+  const elevateContext = runeCtx(db, {
+    sock: socket,
+    group,
+    groupMeta: meta,
+    targetJid: MEMBER,
+  }).ctx;
+  await condemnCommand.execute(elevateContext);
+
+  assert.equal(db.countWarnings(GROUP, MEMBER), 0);
+  assert.deepEqual(socket.removed, [OTHER, MEMBER]);
+});
+
+test('automated feature-specific warnings stop before violation accounting for ELEVATE', async (t) => {
+  const { db, socket, handler, meta } = createHarness(t);
+  db.ensureGroup(GROUP, 'Test Domain');
+  db.profanity.setSetting(GROUP, {
+    enabled: true,
+    mode: 'grace',
+    punishment: 'kick',
+  });
+  db.protection.grantElevate({
+    groupMeta: meta,
+    targetJid: MEMBER,
+    featureId: 'profanity',
+  });
+
+  const message = makeMessage({ id: 'AUTOMATED-PROFANITY-ELEVATE', text: 'badword' });
+  const handled = await handler.applySecurityFilters({
+    socket,
+    msg: message,
+    chatJid: GROUP,
+    senderJid: MEMBER,
+    group: db.ensureGroup(GROUP, 'Test Domain'),
+    groupMeta: meta,
+    botJid: BOT,
+    text: 'badword',
+    isCommand: false,
+  });
+
+  assert.equal(handled, false);
+  assert.equal(db.profanity.getViolationCount(GROUP, MEMBER), 0);
+  assert.equal(db.profanity.hasEvent(`profanity:${GROUP}:${message.key.id}`), false);
+  assert.deepEqual(socket.removed, []);
+  assert.equal(socket.sent.length, 0);
 });

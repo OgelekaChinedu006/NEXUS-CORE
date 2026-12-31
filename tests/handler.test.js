@@ -9,10 +9,16 @@ import profanityCommand from '../commands/security/profanity.js';
 import spamruneCommand from '../commands/atlas-rune/spamrune.js';
 import bankCommand from '../commands/economy/bank.js';
 import exileCommand from '../commands/domain/exile.js';
+import convergeCommand from '../commands/domain/converge.js';
+import summonCommand from '../commands/domain/summon.js';
 import silenceCommand from '../commands/domain/silence.js';
 import unsilenceCommand from '../commands/domain/unsilence.js';
 import maliceCommand from '../commands/sovereign/malice.js';
 import modeCommand from '../commands/sovereign/mode.js';
+import exaltCommand from '../commands/domain/exalt.js';
+import revokeCommand from '../commands/domain/revoke.js';
+import elevateCommand from '../commands/domain/elevate.js';
+import stripCommand from '../commands/domain/strip.js';
 import { MALICE_SETTING_KEY, NexusDatabase } from '../lib/database.js';
 import { CommandError } from '../lib/helpers.js';
 import { createLogger } from '../lib/logger.js';
@@ -411,12 +417,14 @@ test('runtime diagnostics report memory and collection sizes once maintenance is
 });
 
 test('shutdown clears scheduler and caches and bounds Horus waiting', async (t) => {
-  const { handler } = createHarness(t);
+  const { db, handler } = createHarness(t);
   handler.statusCache.put({ id: 'status', message: { conversation: 'status' } });
   handler.horus.cache.set('horus', { expiresAt: Date.now() + 60000 });
   handler.horus.vanishSeen.set('seen', Date.now() + 60000);
+  assert.equal(db.protection.listeners.size, 1);
 
   await handler.shutdown();
+  assert.equal(db.protection.listeners.size, 0);
   let quickChecks = 0;
   handler.db.quickCheck = () => { quickChecks += 1; return { ok: true, messages: ['ok'] }; };
   await handler.runMaintenance(Date.now() + 24 * 60 * 60 * 1000);
@@ -812,6 +820,25 @@ test('Group Status admin and superadmin authors are exempt', async (t) => {
   assert.deepEqual(socket.removed, []);
 });
 
+test('explicit global ban overrides Group Status admin and EXALT exemptions', async (t) => {
+  const { db, socket, handler } = createHarness(t, { groupMeta: makeGroupMeta(true) });
+  const relays = [];
+  socket.relayMessage = async (jid, message, options) => {
+    relays.push({ jid, message, options });
+  };
+  db.runes.setSetting(GROUP, 'groupstatus', { enabled: true, mode: 'exile' });
+  db.protection.grantExalt({ groupMeta: makeGroupMeta(true), targetJid: ADMIN });
+  db.banGlobal(ADMIN, 'explicit global ban', OWNER);
+
+  await handler.handleUpsert(socket, {
+    type: 'notify',
+    messages: [groupStatusMessage({ id: 'BANNED-EXALT-STATUS', author: ADMIN })],
+  });
+
+  assert.equal(db.runes.hasEvent(`groupstatus:${GROUP}:BANNED-EXALT-STATUS`, 'groupstatus'), true);
+  assert.equal(relays.length, 1);
+});
+
 test('Group Status preserves the author LID in revoke payloads and Rune accounting', async (t) => {
   const meta = makeGroupMeta(true);
   const authorLid = '551199999999@lid';
@@ -946,6 +973,33 @@ test('Group Status metadata and author failures fail closed; personal Status Men
   });
   assert.ok(socket.sent.some(({ content }) => /MENTION RUNE/.test(content?.text || '')));
   assert.equal(relayCount, 0);
+});
+
+test('ELEVATE bypasses Status group-mention enforcement before event claims', async (t) => {
+  const { db, socket, handler } = createHarness(t, { groupMeta: makeGroupMeta(true) });
+  db.runes.setSetting(GROUP, 'mention', { enabled: true, mode: 'exile' });
+  db.protection.grantElevate({
+    groupMeta: makeGroupMeta(true),
+    targetJid: MEMBER,
+    featureId: 'mention',
+  });
+
+  await handler.handleUpsert(socket, {
+    type: 'notify',
+    messages: [{
+      key: { id: 'PROTECTED-STATUS-MENTION', remoteJid: 'status@broadcast', participant: MEMBER },
+      message: {
+        extendedTextMessage: {
+          text: 'status mention of group',
+          contextInfo: { groupMentions: [{ groupJid: GROUP, groupSubject: 'Test Domain' }] },
+        },
+      },
+    }],
+  });
+
+  assert.equal(db.runes.hasEvent('mention:status:PROTECTED-STATUS-MENTION', 'mention'), false);
+  assert.equal(db.runes.getViolationCount(GROUP, MEMBER, 'mention'), 0);
+  assert.equal(socket.sent.length, 0);
 });
 
 test('commands receive parsed arguments and a complete context', async (t) => {
@@ -1627,6 +1681,56 @@ test('permission failures are reported before command execution', async (t) => {
   assert.match(socket.sent[0].content.text, /Sovereign owner/);
 });
 
+test('ordinary members, admins, owner and sudo dispatch both mention commands in groups', async (t) => {
+  const { db, socket, handler } = createHarness(t, {
+    commands: [convergeCommand, summonCommand],
+    groupMeta: makeGroupMeta(true),
+  });
+  db.addOperator(SUDO, OWNER);
+
+  for (const [sender, label] of [
+    [MEMBER, 'member'],
+    [ADMIN, 'admin'],
+    [OWNER, 'owner'],
+    [SUDO, 'sudo'],
+  ]) {
+    for (const command of ['converge', 'summon']) {
+      const before = socket.sent.length;
+      await handler.processMessage(socket, makeMessage({
+        id: `DISPATCH-${label}-${command}`,
+        chat: GROUP,
+        sender,
+        text: `!${command}`,
+      }));
+
+      const sends = socket.sent.slice(before);
+      assert.equal(sends.length, 1, `${label} ${command}`);
+      assert.equal(sends[0].jid, GROUP);
+      assert.deepEqual(sends[0].content.mentions, [MEMBER, ADMIN]);
+    }
+  }
+});
+
+test('both mention commands remain group-only through the dispatcher', async (t) => {
+  const { socket, handler } = createHarness(t, {
+    commands: [convergeCommand, summonCommand],
+  });
+
+  for (const command of ['converge', 'summon']) {
+    const before = socket.sent.length;
+    await handler.processMessage(socket, makeMessage({
+      id: `PRIVATE-${command}`,
+      chat: MEMBER,
+      text: `!${command}`,
+    }));
+
+    const replies = socket.sent.slice(before);
+    assert.equal(replies.length, 1, command);
+    assert.match(replies[0].content.text, /AUTHORITY DENIED/);
+    assert.equal(replies[0].content.mentions, undefined);
+  }
+});
+
 test('MALICE owner command works in DMs and groups while non-owners are denied', async (t) => {
   const { db, socket, handler } = createHarness(t, { commands: [maliceCommand] });
 
@@ -2265,6 +2369,7 @@ test('ban checks recognize DM and group identities through message aliases', asy
   const dm = createHarness(t, { commands: [dmCommand] });
   const bannedLid = '777777777777777@lid';
   dm.db.banGlobal(SUDO, 'test', OWNER);
+  dm.db.protection.grantExalt({ targetJid: SUDO });
 
   await dm.handler.processMessage(dm.socket, {
     key: {
@@ -2290,6 +2395,7 @@ test('ban checks recognize DM and group identities through message aliases', asy
   });
   const groupLid = '888888888888888@lid';
   group.db.banFromGroup(GROUP, MEMBER, 'test', OWNER);
+  group.db.protection.grantExalt({ targetJid: MEMBER });
 
   await group.handler.processMessage(group.socket, {
     key: {
@@ -2303,6 +2409,102 @@ test('ban checks recognize DM and group identities through message aliases', asy
   });
   assert.equal(groupExecuted, 0);
   assert.deepEqual(group.socket.removed, [groupLid]);
+});
+
+test('group ban still removes an EXALT-protected returning member', async (t) => {
+  const { db, socket, handler } = createHarness(t, { groupMeta: makeGroupMeta(true) });
+  db.banFromGroup(GROUP, MEMBER, 'explicit group ban', OWNER);
+  db.protection.grantExalt({ targetJid: MEMBER });
+
+  await handler.processMessage(socket, makeMessage({
+    id: 'BANNED-AND-EXALTED',
+    chat: GROUP,
+    sender: MEMBER,
+    text: 'returning message',
+  }));
+
+  assert.deepEqual(socket.removed, [MEMBER]);
+});
+
+test('protection commands resolve group replies and private direct/reply targets through dispatch', async (t) => {
+  const commands = [exaltCommand, revokeCommand, elevateCommand, stripCommand];
+  const { db, socket, handler } = createHarness(t, {
+    commands,
+    groupMeta: makeGroupMeta(true),
+  });
+  db.addOperator(SUDO, OWNER);
+
+  const sendGroupReply = async (id, text) => {
+    const message = makeMessage({
+      id,
+      chat: GROUP,
+      sender: SUDO,
+      text: '',
+    });
+    message.message = {
+      extendedTextMessage: {
+        text,
+        contextInfo: {
+          participant: MEMBER,
+          stanzaId: `QUOTED-${id}`,
+          quotedMessage: { conversation: 'target message' },
+        },
+      },
+    };
+    await handler.processMessage(socket, message);
+  };
+
+  await sendGroupReply('CMD-EXALT-REPLY', '!exalt');
+  assert.equal(db.protection.isExalted(null, MEMBER), true);
+  await sendGroupReply('CMD-ELEVATE-REPLY', '!elevate link');
+  assert.equal(db.protection.isElevated('link', null, MEMBER), true);
+  await sendGroupReply('CMD-STRIP-REPLY', '!strip link');
+  assert.equal(db.protection.isElevated('link', null, MEMBER), false);
+  await sendGroupReply('CMD-REVOKE-REPLY', '!revoke');
+  assert.equal(db.protection.isExalted(null, MEMBER), false);
+
+  const direct = makeMessage({
+    id: 'CMD-EXALT-DM-DIRECT',
+    chat: SUDO,
+    sender: SUDO,
+    text: `!exalt ${OTHER}`,
+  });
+  await handler.processMessage(socket, direct);
+  assert.equal(db.protection.isExalted(null, OTHER), true);
+
+  const dmReply = makeMessage({
+    id: 'CMD-REVOKE-DM-REPLY',
+    chat: SUDO,
+    sender: SUDO,
+    text: '',
+  });
+  dmReply.message = {
+    extendedTextMessage: {
+      text: '!revoke',
+      contextInfo: {
+        remoteJid: OTHER,
+        stanzaId: 'QUOTED-DM-TARGET',
+        quotedMessage: { conversation: 'direct target' },
+      },
+    },
+  };
+  await handler.processMessage(socket, dmReply);
+  assert.equal(db.protection.isExalted(null, OTHER), false);
+});
+
+test('ordinary members cannot dispatch sudo-only protection commands', async (t) => {
+  const { db, socket, handler } = createHarness(t, {
+    commands: [exaltCommand, revokeCommand, elevateCommand, stripCommand],
+    groupMeta: makeGroupMeta(true),
+  });
+  await handler.processMessage(socket, makeMessage({
+    id: 'UNAUTHORIZED-EXALT',
+    chat: GROUP,
+    sender: MEMBER,
+    text: `!exalt ${OTHER}`,
+  }));
+  assert.equal(db.protection.isExalted(null, OTHER), false);
+  assert.equal(db.protection.listExalt().length, 0);
 });
 
 test('group metadata failures log the operation and remain fail-closed', async (t) => {
@@ -2566,6 +2768,23 @@ test('individual silence deletes ordinary messages and commands before routing',
   assert.equal(socket.sent[0].content.delete.id, 'SILENCED-TEXT');
   assert.equal(socket.sent[1].content.delete.id, 'SILENCED-COMMAND');
   assert.equal(executed, 0);
+  assert.equal(db.getUser(MEMBER), null);
+});
+
+test('individual silence remains effective for an EXALT-protected sender', async (t) => {
+  const { db, socket, handler } = createHarness(t);
+  db.individualSilences.set(GROUP, MEMBER, { moderatorJid: ADMIN });
+  db.protection.grantExalt({ targetJid: MEMBER });
+
+  await handler.processMessage(socket, makeMessage({
+    id: 'EXALT-SILENCE',
+    chat: GROUP,
+    sender: MEMBER,
+    text: 'still silenced',
+  }));
+
+  assert.equal(socket.sent.length, 1);
+  assert.equal(socket.sent[0].content.delete.id, 'EXALT-SILENCE');
   assert.equal(db.getUser(MEMBER), null);
 });
 

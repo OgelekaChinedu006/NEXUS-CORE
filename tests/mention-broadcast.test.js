@@ -273,25 +273,35 @@ test('empty participant lists do not send mention messages', async () => {
   assert.match(convergeEmpty.replies[0].text, /EMPTY DOMAIN/);
 });
 
-test('groups above the 500-participant threshold are refused without mentions', async () => {
+test('converge warns above 500 while summon covers more than 500 participants', async () => {
   const loaded = await registry();
   const groupMeta = { participants: participants(501) };
-  for (const name of ['summon', 'converge']) {
-    const { ctx, replies } = context({ groupMeta });
-    await loaded.get(name).execute(ctx);
-    assert.equal(replies.length, 1, name);
-    assert.match(replies[0].text, /DOMAIN TOO VAST/);
-    assert.match(replies[0].text, /SOULS: 501/);
-    assert.match(replies[0].text, /SAFE LIMIT: 500/);
-    assert.equal(replies[0].options.mentions, undefined, name);
-  }
+
+  const converge = context({ groupMeta });
+  await loaded.get('converge').execute(converge.ctx);
+  assert.equal(converge.replies.length, 1);
+  assert.match(converge.replies[0].text, /DOMAIN TOO VAST/);
+  assert.match(converge.replies[0].text, /SOULS: 501/);
+  assert.match(converge.replies[0].text, /SAFE LIMIT: 500/);
+  assert.match(converge.replies[0].text, /SUMMON is the full-coverage alternative/);
+  assert.match(converge.replies[0].text, /Temporary text command for this group: !summon/);
+  assert.equal(converge.replies[0].options.mentions, undefined);
+
+  const summon = context({ groupMeta });
+  await loaded.get('summon').execute(summon.ctx);
+  assert.equal(summon.replies.length, 1);
+  assert.equal(summon.replies[0].options.mentions.length, 501);
+  assert.equal(new Set(summon.replies[0].options.mentions).size, 501);
+  assert.equal(summon.replies[0].options.mentions.includes('bot@s.whatsapp.net'), false);
+  assert.match(summon.replies[0].text, /@user500/);
+  assert.doesNotMatch(summon.replies[0].text, /DOMAIN TOO VAST/);
 });
 
-test('converge stays open to ordinary members while summon remains admin-gated', async () => {
+test('converge and summon declare group access while shadowtag remains admin-gated', async () => {
   const loaded = await registry();
   const summon = loaded.get('summon');
   const converge = loaded.get('converge');
-  assert.deepEqual(summon.permissions, ['admin']);
+  assert.deepEqual(summon.permissions, ['group']);
   assert.deepEqual(converge.permissions, ['group']);
   assert.equal(summon.cooldownMs, 10000);
   assert.equal(converge.cooldownMs, 10000);

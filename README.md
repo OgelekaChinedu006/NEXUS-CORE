@@ -103,7 +103,7 @@ All configuration is read from environment variables. Defaults are defined in `c
 | `SPAM_WINDOW_MS` | `6000` | Anti-flood window. |
 | `SPAM_THRESHOLD` | `7` | Messages that trigger anti-flood. |
 | `SECURITY_ACTION_COOLDOWN_MS` | `30000` | Cooldown between security actions. |
-| `MAX_MENTIONS` | `500` | Maximum eligible participants for one `summon` or `converge` operation. Larger groups are refused. Payload-limit failures split into smaller batches. |
+| `MAX_MENTIONS` | `500` | Maximum eligible participants for one `converge` operation. Above the limit, CONVERGE recommends `!summon`; SUMMON has no application-level total-count cap. Payload-limit failures split into smaller batches, subject to WhatsApp and transport restrictions. |
 | `PROFANITY_WORDS` | built-in list | Comma-separated additional profanity words. |
 | `DEFAULT_WELCOME_TEXT` | built-in template | Override the default welcome template. |
 | `DEFAULT_GOODBYE_TEXT` | built-in template | Override the default departure template. |
@@ -159,7 +159,7 @@ Individual silence supports `!silence @user` for indefinite silence and `!silenc
 Implemented categories and commands:
 
 - **THE SHRINE:** `arise`, `beg`, `pulse`, `manifest`, `eternity`, `sovereign`, `territory`, `dominion`, `footprint`, `soulscan`, `vessel`, `oracle`, `sigil`
-- **DOMAIN:** `cleave`, `silence`, `unsilence`, `release`, `ascend`, `crush`, `dismantle`, `summon`, `shadowtag`, `condemn`, `pardon`, `domainlink`, `exile`, `liberate`, `lockdown`, `purge`, `edict`
+- **DOMAIN:** `cleave`, `silence`, `unsilence`, `release`, `ascend`, `crush`, `dismantle`, `summon`, `shadowtag`, `condemn`, `pardon`, `domainlink`, `exile`, `liberate`, `lockdown`, `purge`, `edict`, `exalt`, `elevate`, `revoke`, `strip`, `resolvealias`
 - **SECURITY:** `malevolent`, `profanity`, `overwhelm`, `vigil`, `judgment`, `welcome`, `departure`, `farewell`, `law`, `doctrine`, `inscribe`, `seal`, `unseal`
 - **SOVEREIGN:** `regime`, `edictor`, `reawaken`, `alliance`, `absence`
 - **ECONOMY:** `tribute`, `labor`, `excavate`, `treasury`, `transfer`, `hierarchy`, `wealth`
@@ -260,11 +260,24 @@ Current coverage:
 - parsing, wrappers, quoted messages, mentions, and prefixes
 - permission checks and moderation-target validation
 - database settings, groups, warnings, moderation, bans, operators, allies, activity, economy, transfers, deduplication, and stats
+- SQLite-backed EXALT/ELEVATE identity resolution, migration rollback, legacy-feature retention, alias-conflict audit, and manual/automated punishment boundaries
 - formatter frames, menus, templates, and progress bars
 - bounded reconnect backoff, duplicate-socket disposal, logout/conflict handling, and connection shutdown
 - owner JID validation, storage directory creation, and single-instance session locking
 - handler ignore rules, deduplication, command context, permissions, timeouts, anti-link behavior, ally bypass, absence mode, rate limits, and participant events
 - command metadata, live menu counts, priority command coverage, sovereign commands, utility commands, and economy commands
+
+## EXALT and ELEVATE coverage
+
+Protection applies only to moderation paths that consult the protection gateway. EXALT protects against integrated automated moderation; ELEVATE applies only to an active feature ID: `link`, `spam`, `bot`, `mention`, `call`, `group-status`, `profanity`, and `media:sticker`, `media:image`, `media:video`, `media:audio`, or `media:document`.
+
+On `messages.upsert`, group moderation filters run only for group messages; private messages can still be processed as commands, and normal message processing checks global bans for non-owner senders before command dispatch (owner bypass remains). Individual silence is group-scoped. `messages.update` is routed to Horus erasure reporting, not the moderation gateway. `call` is the only private event moderation path covered by EXALT/ELEVATE: Call Rune checks the gateway when enabled and when the caller is not treated as privileged. Status broadcasts are not ordinary DM moderation events. This does not imply general DM moderation.
+
+EXALT/ELEVATE do not grant command, owner, sudo, or group-admin permissions and do not cancel global/group bans, individual silences, or deliberate manual administrator sanctions. `condemn` warnings are manual administrator actions; reaching the configured warning threshold can trigger its existing automatic kick even when the target is protected. Generic warning records have no originating moderation feature, so ELEVATE is not inferred for them.
+
+`resolvealias` can clear a stale ambiguity marker only when fresh group participant metadata uniquely identifies the exact participant and the persisted alias owner already matches that identity (or no identity currently owns it). When multiple identity records still own the alias, the command records the failed attempt and leaves all protections and mappings unchanged. It never merges protections based on a phone/LID alias alone.
+
+Previously stored ELEVATE rows for `media:location`, `media:contact`, or `media:view-once` are retained and displayed as unsupported/inactive legacy records. They cannot be newly granted; use `strip` to remove them. Current media enforcement categories do not include location, contact, or view-once as independent categories.
 
 ## Troubleshooting
 

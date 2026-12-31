@@ -793,6 +793,10 @@ test('alliance and moderation commands resolve verified LID and phone aliases sa
     return true;
   });
 
+  db.protection.grantExalt({
+    groupMeta,
+    targetJid: 'member@s.whatsapp.net',
+  });
   for (const [name, action] of [
     ['cleave', 'remove'],
     ['exile', 'remove'],
@@ -1091,25 +1095,34 @@ test('converge rejects private chats, empty registers and unread metadata', asyn
   assert.match(missingMeta.replies[0].text, /DOMAIN UNREADABLE/);
 });
 
-test('converge refuses oversized groups instead of omitting members', async () => {
+test('converge respects the configured limit below, at and above its boundary', async () => {
   const loaded = await registry();
-  const participants = Array.from({ length: 5 }, (_, index) => ({
-    id: `user${index}@s.whatsapp.net`,
-  }));
-  participants.push({ id: 'bot@s.whatsapp.net', admin: 'admin' });
-  const { ctx, replies } = context({
-    groupMeta: { participants },
-    config: baseConfig({ security: { maxMentions: 3 } }),
-  });
-  await loaded.get('converge').execute(ctx);
-  assert.equal(replies.length, 1);
-  assert.match(replies[0].text, /DOMAIN TOO VAST/);
-  assert.match(replies[0].text, /SOULS: 5/);
-  assert.match(replies[0].text, /SAFE LIMIT: 3/);
-  assert.equal(replies[0].options.mentions, undefined);
+  for (const eligibleCount of [2, 3, 4]) {
+    const participants = Array.from({ length: eligibleCount }, (_, index) => ({
+      id: `user${index}@s.whatsapp.net`,
+    }));
+    participants.push({ id: 'bot@s.whatsapp.net', admin: 'admin' });
+    const { ctx, replies } = context({
+      groupMeta: { participants },
+      config: baseConfig({ security: { maxMentions: 3 } }),
+    });
+
+    await loaded.get('converge').execute(ctx);
+    assert.equal(replies.length, 1, `eligibleCount=${eligibleCount}`);
+    if (eligibleCount <= 3) {
+      assert.equal(replies[0].options.mentions.length, eligibleCount);
+      assert.doesNotMatch(replies[0].text, /DOMAIN TOO VAST/);
+    } else {
+      assert.match(replies[0].text, /DOMAIN TOO VAST/);
+      assert.match(replies[0].text, /SOULS: 4/);
+      assert.match(replies[0].text, /SAFE LIMIT: 3/);
+      assert.match(replies[0].text, /Temporary text command for this group: !summon/);
+      assert.equal(replies[0].options.mentions, undefined);
+    }
+  }
 });
 
-test('summon refuses oversized groups instead of omitting members', async () => {
+test('summon is not restricted by the configured converge limit', async () => {
   const loaded = await registry();
   const participants = Array.from({ length: 5 }, (_, index) => ({
     id: `user${index}@s.whatsapp.net`,
@@ -1121,13 +1134,18 @@ test('summon refuses oversized groups instead of omitting members', async () => 
   });
   await loaded.get('summon').execute(ctx);
   assert.equal(replies.length, 1);
-  assert.match(replies[0].text, /DOMAIN TOO VAST/);
-  assert.match(replies[0].text, /SOULS: 5/);
-  assert.match(replies[0].text, /SAFE LIMIT: 3/);
-  assert.equal(replies[0].options.mentions, undefined);
+  assert.deepEqual(replies[0].options.mentions, [
+    'user0@s.whatsapp.net',
+    'user1@s.whatsapp.net',
+    'user2@s.whatsapp.net',
+    'user3@s.whatsapp.net',
+    'user4@s.whatsapp.net',
+  ]);
+  assert.match(replies[0].text, /@user0/);
+  assert.match(replies[0].text, /@user4/);
 });
 
-test('summon and shadowtag keep their aliases, admin gate and mention behaviour', async () => {
+test('summon and shadowtag keep their aliases and distinct access levels', async () => {
   const loaded = await registry();
   const summon = loaded.get('summon');
   const shadowtag = loaded.get('shadowtag');
@@ -1136,7 +1154,7 @@ test('summon and shadowtag keep their aliases, admin gate and mention behaviour'
   assert.equal(loaded.get('tagadmins'), shadowtag);
   assert.deepEqual(summon.aliases, ['tagall']);
   assert.deepEqual(shadowtag.aliases, ['tagadmins']);
-  assert.deepEqual(summon.permissions, ['admin']);
+  assert.deepEqual(summon.permissions, ['group']);
   assert.deepEqual(shadowtag.permissions, ['admin']);
   assert.equal(summon.category, 'domain');
   assert.equal(shadowtag.category, 'domain');
